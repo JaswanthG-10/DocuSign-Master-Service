@@ -43,7 +43,7 @@ class SupportedObjectInfo(BaseModel):
 
     object_type: str
     table_name: str
-    foreign_key: str
+    foreign_key: str | None = None
     description: str
 
 

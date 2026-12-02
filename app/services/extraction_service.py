@@ -259,6 +259,8 @@ class ExtractionService:
             if job is None:
                 return
 
+            await self._job_service.mark_started(scan_id)
+
             hb_task = asyncio.create_task(
                 self._heartbeat_loop(
                     scan_id=scan_id,

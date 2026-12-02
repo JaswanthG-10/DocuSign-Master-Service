@@ -29,9 +29,9 @@ Key components:
 ## 2. How It Was Tested
 
 - **Automated Test Suite (`python -m pytest --cov=app --cov-report=term-missing -v`)**:
-  - **45 passed, 0 failed, 0 skipped** across all 5 test modules (`test_phase1_foundation.py`, `test_phase2_resilience_and_api_client.py`, `test_phase3_extraction.py`, `test_phase4_normalization.py`, `test_phase5_api_hmac_and_audit.py`), achieving **89% overall statement coverage** (no module under 70%).
-  - All DocuSign HTTP calls were mocked with `respx` (`httpx`), MinIO SDK calls were mocked with `unittest.mock.MagicMock`, and database tests ran against async SQLite (`aiosqlite`) plus Alembic migrations on SQLite.
-- **Linter (`python -m ruff check app tests scripts`)**: Passed with 0 errors.
+  - **46 passed, 0 failed, 0 skipped** across all 5 test modules (`test_phase1_foundation.py`, `test_phase2_resilience_and_api_client.py`, `test_phase3_extraction.py`, `test_phase4_normalization.py`, `test_phase5_api_hmac_and_audit.py`), achieving **90% overall statement coverage** (no module under 70%).
+  - All DocuSign HTTP calls were mocked with `respx` (`httpx`), MinIO SDK calls were mocked with `unittest.mock.MagicMock`, and database tests ran against async SQLite (`aiosqlite`) plus Alembic `upgrade head` and `downgrade base` on SQLite.
+- **Linter (`python -m ruff check .`)**: Passed with 0 errors after fixing import order in `alembic/versions/0001_initial_schema.py`.
 - **Type Checker (`python -m mypy app`)**: Installed `mypy 2.4.1`, but execution on this Windows host was blocked by Windows Application Control policy (`ImportError: DLL load failed while importing internal: An Application Control policy has blocked this file`).
 - **Secrets Scan**: Verified `.env`, `keys/`, `*.pem`, and `*.key` are ignored in `.gitignore` and absent from `git ls-files` and `git log --all -p` (only synthetic unit-test fixture strings appear in test files).
 - **Smoke Scripts & Docker**: `scripts/smoke_phase2.py` and `scripts/smoke_phase4.py` were **not run** against live services because no DocuSign sandbox `.env` credentials exist locally, and Docker CLI/Daemon is not installed in this Windows environment so `docker build` / `docker compose up` were **not run**.
@@ -56,7 +56,15 @@ Key components:
 - **Windows `pycryptodome` Native DLL Fallback**: Windows Application Control blocks `Crypto.Util._cpuid_c.pyd` when `minio` eagerly imports `MinioAdmin`; `app/clients/minio_client.py` applies a `win32`-only `minio.crypto` stub with a logged warning (never activated on Linux/Docker).
 - **`EnvelopeNormalizer` `custom_fields` Representation**: Custom fields are stored as a JSON string in `envelopes.custom_fields` rather than a separate normalized child table.
 
-## 6. Items to Confirm With the Coordinator Team
+## 6. Issues Found by Independent Testing and Fixed
+
+1. **`greenlet` missing from `requirements.txt` (HIGH)**: Updated [requirements.txt](file:///C:/Users/jaswa/Downloads/Docu%20sign%20master%20service/requirements.txt) to specify `sqlalchemy[asyncio]>=2.0.35` and `greenlet>=3.0` explicitly. Verified `pip install -r requirements.txt` installs `greenlet` and `SQLAlchemy` in a clean temp venv; runtime import inside the temp venv on this Windows host was blocked by Windows Smart App Control on newly-downloaded SQLAlchemy `.pyd` DLLs (`_cache_key_cy`/`_result_cy`), while the main environment (`pytest -v --cov=app`) passes 46/46 tests. Not yet verified inside Docker (Docker unavailable locally).
+2. **MinIO healthcheck using missing `curl` (MEDIUM)**: Pinned `minio` in [docker-compose.yml](file:///C:/Users/jaswa/Downloads/Docu%20sign%20master%20service/docker-compose.yml) to `minio/minio:RELEASE.2024-11-07T00-52-20Z` and switched healthcheck to `["CMD", "mc", "ready", "local"]`. **UNVERIFIED** at runtime locally because Docker is not installed on this machine; must be verified with `docker-compose up -d` and `docker-compose ps`.
+3. **Bogus `envelope_id` foreign_key on `templates` (LOW)**: Changed `SupportedObjectInfo.foreign_key` to `str | None = None`, set `"foreign_key": None` for `"template"` in `SUPPORTED_OBJECTS_CATALOG`, removed `envelope_id` from `TemplateNormalizer`, `TABLE_SCHEMAS["templates"]`, and `README.md`, and verified in `test_phase4_normalization.py` and `test_phase5_api_hmac_and_audit.py`.
+4. **Ruff import-order errors in `alembic/versions/0001_initial_schema.py` (COSMETIC)**: Ran `ruff check . --fix`, added `ruff>=0.6.0` (and `pytest-cov>=5.0.0`) to `requirements.txt`, verified `ruff check .` reports 0 errors, and verified `alembic upgrade head` followed by `alembic downgrade base` on a fresh SQLite DB.
+5. **`started_at` null when failing during DocuSign auth (COSMETIC)**: Added `JobService.mark_started(scan_id)` called at the top of `ExtractionService._execute_scan` before auth, ensuring `started_at` and `duration_seconds` are populated on auth failures; verified with `test_auth_failure_sets_started_at_completed_at_and_duration`.
+
+## 7. Items to Confirm With the Coordinator Team
 
 1. **Canonical Signing Format**: Confirm `METHOD\nPATH\nTIMESTAMP\nNONCE\nSHA256(BODY)` with lowercase hex HMAC-SHA256 in `X-DS-Signature`.
 2. **Query String Inclusion (`HMAC_INCLUDE_QUERY_STRING`)**: Default is `false` (`PATH` excludes `?query`). Confirm whether Coordinator signs path-only (`false`) or path+query (`true`).

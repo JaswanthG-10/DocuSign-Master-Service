@@ -80,7 +80,6 @@ TABLE_SCHEMAS: dict[str, pa.Schema] = {
     "templates": pa.schema(
         [
             pa.field("template_id", pa.string()),
-            pa.field("envelope_id", pa.string()),
             pa.field("name", pa.string()),
             pa.field("description", pa.string()),
             pa.field("shared", pa.bool_()),
@@ -94,7 +93,7 @@ TABLE_SCHEMAS: dict[str, pa.Schema] = {
     ),
 }
 
-SUPPORTED_OBJECTS_CATALOG: list[dict[str, str]] = [
+SUPPORTED_OBJECTS_CATALOG: list[dict[str, str | None]] = [
     {
         "object_type": "envelope",
         "table_name": "envelopes",
@@ -116,7 +115,7 @@ SUPPORTED_OBJECTS_CATALOG: list[dict[str, str]] = [
     {
         "object_type": "template",
         "table_name": "templates",
-        "foreign_key": "envelope_id",
+        "foreign_key": None,
         "description": "Reusable DocuSign envelope templates configured on the account.",
     },
 ]
@@ -435,6 +434,6 @@ class NormalizationService:
         return await asyncio.to_thread(_scan_files)
 
     @staticmethod
-    def get_supported_objects() -> list[dict[str, str]]:
+    def get_supported_objects() -> list[dict[str, str | None]]:
         """Return static catalog of supported DocuSign objects and output tables."""
         return list(SUPPORTED_OBJECTS_CATALOG)

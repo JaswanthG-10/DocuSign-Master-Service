@@ -231,7 +231,7 @@ Side states: FAILED, CANCELLED, CRASHED
   - **`envelopes`**: `envelope_id`, `status`, `email_subject`, `created_date_time`, `sent_date_time`, `completed_date_time`, `status_changed_date_time`, `sender_user_id`, `sender_email`, `sender_name`, `custom_fields` (JSON string)
   - **`recipients`**: `envelope_id`, `recipient_id`, `recipient_type`, `name`, `email`, `role_name`, `routing_order`, `status`, `sent_date_time`, `delivered_date_time`, `signed_date_time`, `declined_date_time`
   - **`documents`**: `envelope_id`, `document_id`, `name`, `type`, `order`, `pages` (JSON string; metadata only)
-  - **`templates`**: `template_id`, `envelope_id`, `name`, `description`, `shared`, `created`, `last_modified`, `owner_user_id`, `owner_email`, `owner_name`, `page_count`
+  - **`templates`**: `template_id`, `name`, `description`, `shared`, `created`, `last_modified`, `owner_user_id`, `owner_email`, `owner_name`, `page_count` (no `envelope_id` foreign key; templates are account-level definitions)
 - Local scan files are removed **only** after a successful MinIO upload (retained on failure for retries).
 
 ---
@@ -259,3 +259,5 @@ python -m mypy app
   - Ensure a fresh `X-DS-Nonce` is generated per request.
 - **Database hostname errors (`postgres` vs `localhost`)**: Inside Docker Compose use `@postgres:5432`; when running locally on the host use `@localhost:5432` in `DATABASE_URL`.
 - **PowerShell JSON quoting**: PowerShell strips unescaped double quotes when passing JSON strings to Python CLI args. Use `--body-file payload.json` with `scripts/sign_request.py` to avoid quoting issues completely.
+- **`ModuleNotFoundError: greenlet` / SQLAlchemy asyncio**: Async SQLAlchemy requires `greenlet`. Ensure you install via `pip install -r requirements.txt` (which specifies `sqlalchemy[asyncio]>=2.0.35` and `greenlet>=3.0`).
+- **MinIO shows unhealthy in `docker-compose ps`**: Recent MinIO images do not include `curl`. Ensure `docker-compose.yml` uses the pinned `minio/minio:RELEASE.2024-11-07T00-52-20Z` image with `["CMD", "mc", "ready", "local"]` as the healthcheck command, and verify `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` are set in `.env`.

@@ -201,15 +201,20 @@ def test_hmac_all_rejection_and_role_outcomes_and_audit_trail(
     )
 
     # 8. Engineer key allowed on GET (200), rejected on POST & DELETE (403)
-    assert (
-        client.get(
-            "/api/normalization/supported-objects",
-            headers=_signed_headers(
-                test_settings, "GET", "/api/normalization/supported-objects", role="engineer"
-            ),
-        ).status_code
-        == 200
+    sup_resp = client.get(
+        "/api/normalization/supported-objects",
+        headers=_signed_headers(
+            test_settings, "GET", "/api/normalization/supported-objects", role="engineer"
+        ),
     )
+    assert sup_resp.status_code == 200
+    fk_by_obj = {o["object_type"]: o["foreign_key"] for o in sup_resp.json()["objects"]}
+    assert fk_by_obj == {
+        "envelope": "envelope_id",
+        "recipient": "envelope_id",
+        "document": "envelope_id",
+        "template": None,
+    }
     assert (
         client.post(
             "/api/maintenance/cleanup",

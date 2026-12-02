@@ -717,3 +717,44 @@ async def test_background_heartbeat_keeps_429_sleeping_job_alive_and_dead_worker
     assert await dead_svc.detect_crashed_jobs(timeout_minutes=1, session=db_session) == [
         "scan-dead-worker"
     ]
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_sets_started_at_completed_at_and_duration(
+    test_settings: Settings, db_session: AsyncSession
+) -> None:
+    """A job failing at the auth step must still have started_at and duration_seconds populated."""
+    from app.utils.time_utils import calculate_duration
+
+    with respx.mock() as mock:
+        mock.post("https://account-d.docusign.com/oauth/token").mock(
+            side_effect=httpx.ConnectError("DocuSign OAuth unreachable")
+        )
+        async with httpx.AsyncClient() as http_client:
+            auth = DocuSignAuthClient(settings=test_settings, http_client=http_client)
+            api = DocuSignAPIClient(settings=test_settings, http_client=http_client, auth_client=auth)
+            job_svc = JobService(settings=test_settings)
+            extractor = ExtractionService(
+                settings=test_settings,
+                job_service=job_svc,
+                auth_client=auth,
+                api_client=api,
+            )
+            job = await extractor.start_scan(
+                ScanStartRequest(
+                    organization_id="org-auth-fail",
+                    date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
+                    auto_normalize=False,
+                )
+            )
+            await extractor.wait_for_task(job.id)
+
+        failed = await job_svc.get_job(job.id)
+        assert failed is not None
+        assert failed.status == JobStatus.FAILED.value
+        assert failed.error_message and "unreachable" in failed.error_message
+        assert failed.started_at is not None
+        assert failed.completed_at is not None
+        duration = calculate_duration(failed.started_at, failed.completed_at)
+        assert duration is not None
+        assert duration >= 0.0

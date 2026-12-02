@@ -189,6 +189,26 @@ class JobService:
         async with factory() as own_session:
             return await _apply(own_session)
 
+    async def mark_started(
+        self, scan_id: str, session: AsyncSession | None = None
+    ) -> None:
+        """Record started_at when background execution begins (idempotent)."""
+        async def _apply(s: AsyncSession) -> None:
+            job = await s.get(Job, scan_id)
+            if job is not None:
+                now = _utcnow()
+                if job.started_at is None:
+                    job.started_at = now
+                job.last_heartbeat = now
+                await s.commit()
+
+        if session is not None:
+            await _apply(session)
+            return
+        factory = get_session_factory()
+        async with factory() as own_session:
+            await _apply(own_session)
+
     async def update_heartbeat(
         self, scan_id: str, session: AsyncSession | None = None
     ) -> None:

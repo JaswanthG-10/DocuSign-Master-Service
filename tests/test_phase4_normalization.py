@@ -208,7 +208,7 @@ def test_document_and_template_normalizers() -> None:
     )
     t0 = tpl_res["templates"][0]
     assert t0["template_id"] == "tpl-400"
-    assert t0["envelope_id"] is None
+    assert "envelope_id" not in t0
     assert t0["shared"] is True
     assert t0["page_count"] == 4
     assert t0["owner_name"] == "Alice"

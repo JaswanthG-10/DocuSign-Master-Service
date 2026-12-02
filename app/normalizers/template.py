@@ -30,9 +30,6 @@ class TemplateNormalizer(BaseNormalizer):
             template_id = clean_scalar(
                 flat.get("template_id") or record.get("templateId") or record.get("template_id")
             )
-            envelope_id = clean_scalar(
-                flat.get("envelope_id") or record.get("envelopeId") or record.get("envelope_id")
-            )
             owner_name = clean_scalar(
                 flat.get("owner_name")
                 or flat.get("owner_user_name")
@@ -46,7 +43,6 @@ class TemplateNormalizer(BaseNormalizer):
             row: dict[str, Any] = {
                 **flat,
                 "template_id": str(template_id) if template_id is not None else None,
-                "envelope_id": str(envelope_id) if envelope_id is not None else None,
                 "name": clean_scalar(flat.get("name")),
                 "description": clean_scalar(flat.get("description")),
                 "shared": parse_bool(flat.get("shared") if "shared" in flat else record.get("shared")),
