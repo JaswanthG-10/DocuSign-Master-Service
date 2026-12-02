@@ -180,10 +180,13 @@ class MinIOClient:
         processing_date: date | datetime | str,
         tables: dict[str, Path | bytes],
         ext: str = "parquet",
-    ) -> dict[str, str]:
-        """Ensure bucket exists and upload each normalized table to its canonical MinIO path."""
+    ) -> list[str]:
+        """Ensure bucket exists and upload each normalized table to its canonical MinIO path.
+
+        Returns the list of uploaded object keys.
+        """
         await self.ensure_bucket_exists(organization_id=organization_id, scan_id=scan_id)
-        uploaded: dict[str, str] = {}
+        uploaded_keys: list[str] = []
         content_type = "application/octet-stream" if ext == "parquet" else "application/json"
 
         for table_name, source in tables.items():
@@ -209,9 +212,9 @@ class MinIOClient:
                     organization_id=organization_id,
                     scan_id=scan_id,
                 )
-            uploaded[table_name] = key
+            uploaded_keys.append(key)
 
-        return uploaded
+        return uploaded_keys
 
     async def check_health(self) -> bool:
         """Lightweight readiness check verifying MinIO connectivity."""

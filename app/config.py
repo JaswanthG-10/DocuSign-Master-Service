@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     DATA_DIR: str = "./data"
     HEARTBEAT_INTERVAL_SECONDS: int = 30
     CRASH_TIMEOUT_MINUTES: int = 15
+    DETAIL_CHECKPOINT_BATCH_SIZE: int = 10
     AUTO_RESUME_CRASHED_ON_STARTUP: bool = False
 
     # --- Database ---

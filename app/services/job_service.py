@@ -17,9 +17,11 @@ from app.db import get_session_factory
 from app.models.job import (
     ACTIVE_JOB_STATUSES,
     IN_PROGRESS_JOB_STATUSES,
+    InvalidStateTransitionError,
     Job,
     JobCheckpoint,
     JobStatus,
+    validate_job_transition,
 )
 from app.schemas.credentials import DocuSignCredentials
 from app.utils.encryption import Encrypter
@@ -29,7 +31,17 @@ from app.utils.serialization import deep_serialize
 logger = logging.getLogger(__name__)
 
 _SECRET_CONFIG_KEYS = frozenset(
-    {"credentials", "private_key", "access_token", "secret", "password", "private_key_path"}
+    {
+        "credentials",
+        "private_key",
+        "private_key_path",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "secret_key",
+        "password",
+        "authorization",
+    }
 )
 
 
@@ -37,16 +49,24 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _sanitize_request_config(config: dict[str, Any] | None) -> dict[str, Any]:
-    """Strip any credential or secret fields before persisting request_config."""
-    if not config:
+def _sanitize_request_config(config: Any) -> Any:
+    """Recursively strip credential and secret fields before persisting request_config."""
+    if config is None:
         return {}
-    sanitized: dict[str, Any] = {}
-    for k, v in config.items():
-        if str(k).lower() in _SECRET_CONFIG_KEYS:
-            continue
-        sanitized[str(k)] = deep_serialize(v)
-    return sanitized
+    if isinstance(config, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in config.items():
+            key_str = str(k)
+            lowered = key_str.lower()
+            if lowered in _SECRET_CONFIG_KEYS or any(
+                s in lowered for s in ("private_key", "secret", "password", "access_token")
+            ):
+                continue
+            sanitized[key_str] = _sanitize_request_config(v)
+        return sanitized
+    if isinstance(config, (list, tuple)):
+        return [_sanitize_request_config(item) for item in config]
+    return deep_serialize(config)
 
 
 class JobService:
@@ -61,7 +81,7 @@ class JobService:
         )
 
     def _scan_dir(self, scan_id: str) -> Path:
-        return Path(self._settings.DATA_DIR) / "scans" / scan_id
+        return Path(self._settings.DATA_DIR) / scan_id
 
     def encrypt_credentials(self, credentials: DocuSignCredentials | None) -> str | None:
         """Encrypt credentials JSON with Fernet if credentials are supplied."""
@@ -138,13 +158,15 @@ class JobService:
         error_message: str | None = None,
         session: AsyncSession | None = None,
     ) -> Job | None:
-        """Transition a Job's status and update timestamps."""
+        """Transition a Job's status (enforcing the state machine) and update timestamps."""
         status_val = status.value if isinstance(status, JobStatus) else status
 
         async def _apply(s: AsyncSession) -> Job | None:
             job = await s.get(Job, scan_id)
             if job is None:
                 return None
+            if job.status != status_val:
+                validate_job_transition(job.status, status_val)
             now = _utcnow()
             job.status = status_val
             job.last_heartbeat = now
@@ -300,6 +322,7 @@ class JobService:
             job = await s.get(Job, scan_id)
             if job is None:
                 return None
+            validate_job_transition(job.status, JobStatus.COMPLETED.value)
             now = _utcnow()
             job.status = JobStatus.COMPLETED.value
             job.completed_at = now
@@ -330,6 +353,9 @@ class JobService:
             job = await s.get(Job, scan_id)
             if job is None:
                 return None
+            if job.status == JobStatus.FAILED.value:
+                return job
+            validate_job_transition(job.status, JobStatus.FAILED.value)
             now = _utcnow()
             job.status = JobStatus.FAILED.value
             job.error_message = str(error)[:4000]
@@ -353,6 +379,8 @@ class JobService:
             job = await s.get(Job, scan_id)
             if job is None:
                 return None
+            if job.status != JobStatus.CANCELLED.value:
+                validate_job_transition(job.status, JobStatus.CANCELLED.value)
             now = _utcnow()
             job.status = JobStatus.CANCELLED.value
             job.completed_at = now
@@ -372,7 +400,7 @@ class JobService:
         timeout_minutes: int | None = None,
         session: AsyncSession | None = None,
     ) -> list[str]:
-        """Flag active in-progress jobs with stale heartbeats as CRASHED."""
+        """Flag jobs in an in-progress state with stale heartbeats as CRASHED."""
         timeout = (
             timeout_minutes
             if timeout_minutes is not None
@@ -382,7 +410,7 @@ class JobService:
 
         async def _apply(s: AsyncSession) -> list[str]:
             stmt = select(Job).where(
-                Job.status.in_(ACTIVE_JOB_STATUSES),
+                Job.status.in_(IN_PROGRESS_JOB_STATUSES),
                 Job.last_heartbeat < cutoff,
             )
             stale_jobs = (await s.execute(stmt)).scalars().all()

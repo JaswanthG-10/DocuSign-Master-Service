@@ -1,10 +1,12 @@
-"""Top-level extraction orchestrator with background execution, local paging, and resume."""
+"""Top-level extraction orchestrator with background execution, atomic disk paging, and resume."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import os
+import tempfile
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,9 +33,21 @@ class ScanNotFoundError(Exception):
     """Raised when a requested scan_id does not exist."""
 
 
-def _write_json_sync(path: Path, data: Any) -> None:
+def _write_json_atomic_sync(path: Path, data: Any) -> None:
+    """Atomically write JSON to disk via a temp file in the target directory + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, default=str), encoding="utf-8")
+    serialized = json.dumps(data, default=str)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(serialized)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def _read_json_sync(path: Path) -> Any:
@@ -50,6 +64,7 @@ class ExtractionService:
         auth_client: DocuSignAuthClient | None = None,
         api_client: DocuSignAPIClient | None = None,
         normalization_service: "NormalizationService | None" = None,
+        detail_checkpoint_batch_size: int | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._job_service = job_service or JobService(settings=self._settings)
@@ -58,6 +73,11 @@ class ExtractionService:
             settings=self._settings, auth_client=self._auth_client
         )
         self._normalization_service = normalization_service
+        self._detail_checkpoint_batch_size = (
+            detail_checkpoint_batch_size
+            if detail_checkpoint_batch_size is not None
+            else self._settings.DETAIL_CHECKPOINT_BATCH_SIZE
+        )
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_flags: set[str] = set()
 
@@ -66,16 +86,16 @@ class ExtractionService:
         self._normalization_service = service
 
     def _scan_dir(self, scan_id: str) -> Path:
-        return Path(self._settings.DATA_DIR) / "scans" / scan_id
+        return Path(self._settings.DATA_DIR) / scan_id
 
     def _raw_envelopes_dir(self, scan_id: str) -> Path:
-        return self._scan_dir(scan_id) / "raw" / "envelopes"
+        return self._scan_dir(scan_id) / "envelopes"
 
     def _raw_details_dir(self, scan_id: str) -> Path:
-        return self._scan_dir(scan_id) / "raw" / "details"
+        return self._scan_dir(scan_id) / "details"
 
     def _raw_templates_dir(self, scan_id: str) -> Path:
-        return self._scan_dir(scan_id) / "raw" / "templates"
+        return self._scan_dir(scan_id) / "templates"
 
     async def _is_cancelled(self, scan_id: str) -> bool:
         if scan_id in self._cancel_flags:
@@ -137,7 +157,11 @@ class ExtractionService:
         job = await self._job_service.get_job(scan_id)
         if job is None:
             raise ScanNotFoundError(f"Scan '{scan_id}' not found.")
-        if job.status in {JobStatus.COMPLETED.value, JobStatus.FAILED.value, JobStatus.CANCELLED.value}:
+        if job.status in {
+            JobStatus.COMPLETED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+        }:
             return job
         self._cancel_flags.add(scan_id)
         updated = await self._job_service.cancel_job(scan_id)
@@ -221,8 +245,11 @@ class ExtractionService:
             upload_to_minio = bool(config.get("upload_to_minio", True))
             output_format = str(config.get("output_format", "parquet"))
 
-            # 1. Authenticate & resolve base URL
-            auth_server = (creds.auth_server if creds and creds.auth_server else None) or self._settings.DOCUSIGN_AUTH_SERVER
+            # 1. Authenticate & resolve base URL once per run
+            auth_server = (
+                (creds.auth_server if creds and creds.auth_server else None)
+                or self._settings.DOCUSIGN_AUTH_SERVER
+            )
             account_id = creds.account_id if creds else None
             access_token = await self._auth_client.get_access_token(creds)
             account_info = await self._auth_client.resolve_account_base_url(
@@ -231,6 +258,10 @@ class ExtractionService:
                 account_id=account_id,
             )
             api_base_url = account_info.api_base_url
+
+            if await self._is_cancelled(scan_id):
+                await self._job_service.cancel_job(scan_id)
+                return
 
             # 2. FETCHING_ENVELOPES
             await self._job_service.update_job_status(scan_id, JobStatus.FETCHING_ENVELOPES)
@@ -252,20 +283,21 @@ class ExtractionService:
                     return
 
                 page = await self._api_client.list_envelopes(
-                    api_base_url=api_base_url,
-                    access_token=access_token,
                     from_date=job.date_range_from,
                     to_date=job.date_range_to,
                     start_position=start_pos,
                     next_uri=next_uri,
+                    api_base_url=api_base_url,
+                    access_token=access_token,
+                    credentials=creds,
                     organization_id=job.organization_id,
                     scan_id=scan_id,
                 )
-                page_path = self._raw_envelopes_dir(scan_id) / f"page_{page_index:05d}.json"
-                await asyncio.to_thread(_write_json_sync, page_path, page.envelopes)
+                page_index += 1
+                page_path = self._raw_envelopes_dir(scan_id) / f"page_{page_index:04d}.json"
+                await asyncio.to_thread(_write_json_atomic_sync, page_path, page.envelopes)
 
                 total_envelopes += len(page.envelopes)
-                page_index += 1
                 next_uri = page.next_uri
                 env_done = page.next_position is None
                 start_pos = page.next_position if page.next_position is not None else 0
@@ -283,7 +315,11 @@ class ExtractionService:
                 )
                 await self._job_service.update_heartbeat(scan_id)
 
-            # 3. FETCHING_DETAILS (recipients & documents per envelope)
+            if await self._is_cancelled(scan_id):
+                await self._job_service.cancel_job(scan_id)
+                return
+
+            # 3. FETCHING_DETAILS (recipients & documents per envelope, batched checkpoints)
             await self._job_service.update_job_status(scan_id, JobStatus.FETCHING_DETAILS)
             envelope_ids = await self._load_all_envelope_ids(scan_id)
 
@@ -298,40 +334,58 @@ class ExtractionService:
 
             recipients_count = int(details_cp_data.get("recipients_count", 0))
             documents_count = int(details_cp_data.get("documents_count", 0))
+            batch_size = max(1, self._detail_checkpoint_batch_size)
+            since_last_checkpoint = 0
+
+            async def _flush_details_checkpoint(final: bool = False) -> None:
+                await self._job_service.save_checkpoint(
+                    scan_id=scan_id,
+                    stage=CheckpointStage.DETAILS.value,
+                    cursor_position=completed_env_ids[-1] if completed_env_ids else None,
+                    records_processed=len(completed_env_ids),
+                    checkpoint_data={
+                        "completed_envelope_ids": completed_env_ids,
+                        "recipients_count": recipients_count,
+                        "documents_count": documents_count,
+                        "completed": final or (len(completed_env_ids) >= len(envelope_ids)),
+                    },
+                )
 
             for envelope_id in envelope_ids:
                 if envelope_id in completed_set:
                     continue
                 if await self._is_cancelled(scan_id):
+                    if since_last_checkpoint > 0:
+                        await _flush_details_checkpoint(final=False)
                     await self._job_service.cancel_job(scan_id)
                     return
 
                 recipients_payload = await self._api_client.get_envelope_recipients(
+                    envelope_id=envelope_id,
                     api_base_url=api_base_url,
                     access_token=access_token,
-                    envelope_id=envelope_id,
+                    credentials=creds,
                     organization_id=job.organization_id,
                     scan_id=scan_id,
                 )
                 documents_payload = await self._api_client.get_envelope_documents(
+                    envelope_id=envelope_id,
                     api_base_url=api_base_url,
                     access_token=access_token,
-                    envelope_id=envelope_id,
+                    credentials=creds,
                     organization_id=job.organization_id,
                     scan_id=scan_id,
                 )
 
-                rec_path = self._raw_details_dir(scan_id) / f"{envelope_id}_recipients.json"
-                doc_path = self._raw_details_dir(scan_id) / f"{envelope_id}_documents.json"
+                detail_path = self._raw_details_dir(scan_id) / f"{envelope_id}.json"
                 await asyncio.to_thread(
-                    _write_json_sync,
-                    rec_path,
-                    {"envelopeId": envelope_id, "recipients": recipients_payload},
-                )
-                await asyncio.to_thread(
-                    _write_json_sync,
-                    doc_path,
-                    {"envelopeId": envelope_id, "documents": documents_payload},
+                    _write_json_atomic_sync,
+                    detail_path,
+                    {
+                        "envelopeId": envelope_id,
+                        "recipients": recipients_payload,
+                        "documents": documents_payload,
+                    },
                 )
 
                 recipients_count += sum(
@@ -341,26 +395,23 @@ class ExtractionService:
 
                 completed_set.add(envelope_id)
                 completed_env_ids.append(envelope_id)
+                since_last_checkpoint += 1
 
-                await self._job_service.save_checkpoint(
-                    scan_id=scan_id,
-                    stage=CheckpointStage.DETAILS.value,
-                    cursor_position=envelope_id,
-                    records_processed=len(completed_env_ids),
-                    checkpoint_data={
-                        "completed_envelope_ids": completed_env_ids,
-                        "recipients_count": recipients_count,
-                        "documents_count": documents_count,
-                        "completed": len(completed_env_ids) >= len(envelope_ids),
-                    },
-                )
+                if since_last_checkpoint >= batch_size:
+                    await _flush_details_checkpoint(final=False)
+                    since_last_checkpoint = 0
                 await self._job_service.update_heartbeat(scan_id)
+
+            if since_last_checkpoint > 0 or (envelope_ids and not details_cp_data.get("completed")):
+                await _flush_details_checkpoint(final=True)
 
             # 4. Templates
             total_templates = 0
             if include_templates:
                 tpl_cp = (
-                    await self._job_service.get_stage_checkpoint(scan_id, CheckpointStage.TEMPLATES.value)
+                    await self._job_service.get_stage_checkpoint(
+                        scan_id, CheckpointStage.TEMPLATES.value
+                    )
                     if resume
                     else None
                 )
@@ -379,18 +430,19 @@ class ExtractionService:
                         return
 
                     tpl_page = await self._api_client.list_templates(
-                        api_base_url=api_base_url,
-                        access_token=access_token,
                         start_position=tpl_start_pos,
                         next_uri=tpl_next_uri,
+                        api_base_url=api_base_url,
+                        access_token=access_token,
+                        credentials=creds,
                         organization_id=job.organization_id,
                         scan_id=scan_id,
                     )
-                    tpl_path = self._raw_templates_dir(scan_id) / f"page_{tpl_page_idx:05d}.json"
-                    await asyncio.to_thread(_write_json_sync, tpl_path, tpl_page.templates)
+                    tpl_page_idx += 1
+                    tpl_path = self._raw_templates_dir(scan_id) / f"page_{tpl_page_idx:04d}.json"
+                    await asyncio.to_thread(_write_json_atomic_sync, tpl_path, tpl_page.templates)
 
                     total_templates += len(tpl_page.templates)
-                    tpl_page_idx += 1
                     tpl_next_uri = tpl_page.next_uri
                     tpl_done = tpl_page.next_position is None
                     tpl_start_pos = (
@@ -428,14 +480,22 @@ class ExtractionService:
                     output_format=output_format,
                     save_to_disk=True,
                     upload_to_minio=upload_to_minio,
+                    complete_on_success=False,
                 )
                 extraction_stats.update(norm_result.get("table_counts", {}))
+
+            if await self._is_cancelled(scan_id):
+                await self._job_service.cancel_job(scan_id)
+                return
 
             await self._job_service.complete_job(scan_id, stats=extraction_stats)
             logger.info("Scan %s completed successfully", scan_id)
 
         except asyncio.CancelledError:
-            await self._job_service.cancel_job(scan_id)
+            if not await self._is_cancelled(scan_id):
+                await self._job_service.cancel_job(scan_id)
         except Exception as exc:
+            if await self._is_cancelled(scan_id):
+                return
             logger.exception("Scan %s failed: %s", scan_id, exc)
             await self._job_service.fail_job(scan_id, str(exc))

@@ -41,6 +41,89 @@ IN_PROGRESS_JOB_STATUSES: tuple[str, ...] = (
     JobStatus.UPLOADING_TO_MINIO.value,
 )
 
+VALID_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
+    JobStatus.PENDING.value: frozenset(
+        {
+            JobStatus.FETCHING_ENVELOPES.value,
+            JobStatus.NORMALIZING.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+            JobStatus.CRASHED.value,
+        }
+    ),
+    JobStatus.FETCHING_ENVELOPES.value: frozenset(
+        {
+            JobStatus.FETCHING_DETAILS.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+            JobStatus.CRASHED.value,
+        }
+    ),
+    JobStatus.FETCHING_DETAILS.value: frozenset(
+        {
+            JobStatus.NORMALIZING.value,
+            JobStatus.UPLOADING_TO_MINIO.value,
+            JobStatus.COMPLETED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+            JobStatus.CRASHED.value,
+        }
+    ),
+    JobStatus.NORMALIZING.value: frozenset(
+        {
+            JobStatus.UPLOADING_TO_MINIO.value,
+            JobStatus.COMPLETED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+            JobStatus.CRASHED.value,
+        }
+    ),
+    JobStatus.UPLOADING_TO_MINIO.value: frozenset(
+        {
+            JobStatus.COMPLETED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+            JobStatus.CRASHED.value,
+        }
+    ),
+    JobStatus.COMPLETED.value: frozenset(
+        {
+            JobStatus.NORMALIZING.value,
+        }
+    ),
+    JobStatus.FAILED.value: frozenset(
+        {
+            JobStatus.PENDING.value,
+        }
+    ),
+    JobStatus.CANCELLED.value: frozenset(
+        {
+            JobStatus.PENDING.value,
+        }
+    ),
+    JobStatus.CRASHED.value: frozenset(
+        {
+            JobStatus.PENDING.value,
+        }
+    ),
+}
+
+
+class InvalidStateTransitionError(ValueError):
+    """Raised when a job status transition violates the lifecycle state machine."""
+
+    def __init__(self, current_status: str, target_status: str) -> None:
+        super().__init__(f"Invalid job state transition: {current_status} -> {target_status}")
+        self.current_status = current_status
+        self.target_status = target_status
+
+
+def validate_job_transition(current_status: str, target_status: str) -> None:
+    """Validate transition against VALID_JOB_TRANSITIONS, raising InvalidStateTransitionError."""
+    allowed = VALID_JOB_TRANSITIONS.get(current_status, frozenset())
+    if target_status not in allowed:
+        raise InvalidStateTransitionError(current_status, target_status)
+
 
 class CheckpointStage(str, Enum):
     """Valid checkpoint stages during extraction."""

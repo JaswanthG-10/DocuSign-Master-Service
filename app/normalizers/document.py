@@ -4,44 +4,61 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.normalizers.base import BaseNormalizer, flatten_dict
+from app.normalizers.base import (
+    BaseNormalizer,
+    clean_scalar,
+    flatten_dict,
+    parse_int,
+    to_json_string,
+)
+
+
+def _normalize_single_document(
+    item: dict[str, Any],
+    envelope_id: str | None,
+) -> dict[str, Any]:
+    item_copy = dict(item)
+    raw_pages = item_copy.pop("pages", None)
+    flat = flatten_dict(item_copy)
+    resolved_eid = clean_scalar(envelope_id or flat.get("envelope_id"))
+    doc_id = clean_scalar(flat.get("document_id") or item.get("documentId"))
+    return {
+        **flat,
+        "envelope_id": str(resolved_eid) if resolved_eid is not None else None,
+        "document_id": str(doc_id) if doc_id is not None else None,
+        "name": clean_scalar(flat.get("name")),
+        "type": clean_scalar(flat.get("type")),
+        "order": parse_int(flat.get("order") or item.get("order")),
+        "pages": to_json_string(raw_pages),
+    }
 
 
 class DocumentNormalizer(BaseNormalizer):
-    """Flattens DocuSign envelope document objects into the `documents` table."""
+    """Flattens DocuSign envelope document metadata into the `documents` table."""
 
     table_name = "documents"
 
     def normalize(self, records: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         rows: list[dict[str, Any]] = []
         for record in records:
-            envelope_id = record.get("envelopeId") or record.get("envelope_id")
+            if not isinstance(record, dict):
+                continue
+            raw_eid = clean_scalar(record.get("envelopeId") or record.get("envelope_id"))
+            envelope_id = str(raw_eid) if raw_eid is not None else None
 
-            # Support wrapped {"envelopeId": ..., "documents": {"envelopeDocuments": [...]}}
             docs_container = record.get("documents")
             if isinstance(docs_container, dict):
-                doc_list = docs_container.get("envelopeDocuments", [])
-                for item in doc_list:
-                    if not isinstance(item, dict):
-                        continue
-                    flat = flatten_dict(item)
-                    flat["envelope_id"] = str(envelope_id) if envelope_id is not None else flat.get("envelope_id")
-                    rows.append(flat)
+                for item in docs_container.get("envelopeDocuments", []):
+                    if isinstance(item, dict):
+                        rows.append(_normalize_single_document(item, envelope_id))
                 continue
 
-            # Support direct {"envelopeId": ..., "envelopeDocuments": [...]}
             if isinstance(record.get("envelopeDocuments"), list):
                 for item in record["envelopeDocuments"]:
-                    if not isinstance(item, dict):
-                        continue
-                    flat = flatten_dict(item)
-                    flat["envelope_id"] = str(envelope_id) if envelope_id is not None else flat.get("envelope_id")
-                    rows.append(flat)
+                    if isinstance(item, dict):
+                        rows.append(_normalize_single_document(item, envelope_id))
                 continue
 
-            # Single document dict
-            flat = flatten_dict(record)
-            flat["envelope_id"] = str(envelope_id) if envelope_id is not None else flat.get("envelope_id")
-            rows.append(flat)
+            rows.append(_normalize_single_document(record, envelope_id))
 
         return {self.table_name: rows}

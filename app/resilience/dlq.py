@@ -56,7 +56,14 @@ def scrub_payload(payload: Any) -> Any:
             lowered = key_str.lower()
             if lowered in _SENSITIVE_KEY_EXACT or any(
                 token in lowered
-                for token in ("private_key", "secret", "password", "access_token", "authorization")
+                for token in (
+                    "private_key",
+                    "secret",
+                    "password",
+                    "token",
+                    "authorization",
+                    "api_key",
+                )
             ):
                 cleaned[key_str] = "[REDACTED]"
             else:
