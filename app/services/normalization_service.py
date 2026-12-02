@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -322,7 +322,7 @@ class NormalizationService:
                 return payload_bytes, saved_paths
 
             payload_bytes, saved_paths = await asyncio.to_thread(_render_and_save)
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             await self._job_service.update_entity_counts(
                 scan_id,
                 counts=table_counts,
@@ -345,8 +345,10 @@ class NormalizationService:
                     tables=upload_sources,
                     ext=fmt,
                 )
-                uploaded_keys_map = dict(zip(upload_sources.keys(), uploaded_keys_list))
-                minio_uploaded_at = datetime.now(timezone.utc)
+                uploaded_keys_map = dict(
+                    zip(upload_sources.keys(), uploaded_keys_list, strict=True)
+                )
+                minio_uploaded_at = datetime.now(UTC)
                 await self._job_service.update_entity_counts(
                     scan_id,
                     counts={"_uploaded_keys": uploaded_keys_map},

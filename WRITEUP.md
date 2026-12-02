@@ -1,49 +1,65 @@
 # Implementation Writeup — `docusign-master-service`
 
-## 1. What Was Built
+## 1. What I Built
 
-The full `docusign-master-service` microservice has been implemented per `DESIGN.md`:
+A production-structured FastAPI microservice (`docusign-master-service`) that extracts envelope, recipient, document, and template data from the DocuSign eSignature REST API v2.1 on demand, normalizes nested JSON into typed flat tables (`envelopes`, `recipients`, `documents`, `templates`), writes Parquet (or JSON) atomically, and publishes them to MinIO.
 
-- **Configuration & Security Validation (`app/config.py`, `app/logging_config.py`, `app/utils/`)**:
-  - Environment-driven `Settings` grouped by App, Database, DocuSign, Rate Limiting, Pagination, MinIO, Resilience, HMAC, Encryption, and Health Checks.
-  - Fail-fast validation in `staging` and `production` rejecting placeholder secrets, disabled HMAC, or `DEBUG=True`.
-  - Structured JSON logging with regex-based secret redaction (`SecretRedactingFilter`), plus `deep_serialize`, `calculate_duration`, `build_pagination_info`, and Fernet `Encrypter`.
-- **Database & Migrations (`app/db.py`, `app/models/`, `alembic/`)**:
-  - Async SQLAlchemy 2.x models for `jobs`, `job_checkpoints`, `audit_logs`, and `failed_external_calls`.
-  - Initial Alembic migration (`0001_initial_schema.py`) creating all four tables and indexes.
-- **DocuSign Auth & API Clients (`app/clients/docusign_auth.py`, `app/clients/docusign_api.py`)**:
-  - `DocuSignAuthClient` supporting RS256 JWT Grant token exchange, in-memory token caching until near expiry, `/oauth/userinfo` account/base URI discovery, and `/api/validate-credentials`.
-  - `DocuSignAPIClient` supporting `list_envelopes` (`from_date` required, `start_position`/`count`/`next_uri` paging), `get_envelope_recipients`, `get_envelope_documents`, and `list_templates`.
-- **Resilience (`app/resilience/`)**:
-  - `rate_limiter.py`: Intercepts HTTP 429 before retry logic, parses `Retry-After` (with configured default fallback), sleeps, and retries up to `DOCUSIGN_MAX_RETRIES_ON_429` without consuming the generic retry budget.
-  - `retry.py`: `is_retryable` handles timeouts, connection errors, and HTTP 500/502/503/504 (excluding 429); `retry_call` wraps external DocuSign and MinIO calls with bounded backoff + jitter.
-  - `dlq.py`: `write_to_dlq` scrubs sensitive keys/PEM blocks, caps payload size (`DLQ_PAYLOAD_MAX_BYTES`), persists to `failed_external_calls`, and never raises.
+Key components:
+- **Foundation & Auth (`app/config.py`, `app/db.py`, `app/models/`, `alembic/`, `app/clients/docusign_auth.py`, `app/logging_config.py`, `app/utils/`)**:
+  - Environment-driven `Settings` with strict fail-fast startup validation in `staging`/`production` (refuses placeholder secrets, disabled HMAC, or `DEBUG=true`, and enforces `CRASH_TIMEOUT_MINUTES * 60 > HEARTBEAT_INTERVAL_SECONDS`).
+  - Async SQLAlchemy 2.x models and Alembic initial migration (`0001_initial_schema.py`) for `jobs`, `job_checkpoints`, `audit_logs`, and `failed_external_calls`.
+  - `DocuSignAuthClient` performing RS256 JWT Grant authentication, near-expiry token caching, and one-time `/oauth/userinfo` base URI/account discovery.
+  - Structured JSON logging with secret-redacting filters and Fernet `Encrypter` for encrypting per-scan credentials at rest.
+- **Resilience & DocuSign API Client (`app/clients/docusign_api.py`, `app/resilience/`)**:
+  - `DocuSignAPIClient` with `start_position`/`count`/`next_uri` paging, automatic one-time `401` token refresh, and tuple-unpackable `(records, next_position)` page results.
+  - Dedicated HTTP `429` rate-limiter (`handle_rate_limit_response`) honoring `Retry-After` (or configured default) before generic retries without consuming the retry budget, capped by `DOCUSIGN_MAX_RETRIES_ON_429`.
+  - Bounded retry with jitter (`retry_call`) for timeouts, connection errors, and `500/502/503/504`, feeding exhausted calls into a scrubbed, byte-capped DLQ (`write_to_dlq`).
 - **Job Lifecycle & Extraction (`app/services/job_service.py`, `app/services/extraction_service.py`)**:
-  - Full state machine (`PENDING -> FETCHING_ENVELOPES -> FETCHING_DETAILS -> NORMALIZING -> UPLOADING_TO_MINIO -> COMPLETED`, plus `FAILED`, `CANCELLED`, `CRASHED`).
-  - Background extraction saving each raw page to disk, updating heartbeats, checking cancellation between pages/envelopes, checkpointing `envelopes`, `details`, and `templates`, and resuming cleanly without re-fetching completed work.
-  - Startup detection marking abandoned in-progress jobs as `CRASHED` (with optional auto-resume flag).
-- **Normalization & MinIO (`app/normalizers/`, `app/clients/minio_client.py`, `app/services/normalization_service.py`)**:
-  - `EnvelopeNormalizer`, `RecipientNormalizer`, `DocumentNormalizer`, and `TemplateNormalizer` flattening nested objects into `snake_case` tables with `envelope_id` foreign key.
-  - Parquet (`pandas`/`pyarrow`) and JSON output generation, MinIO uploads to `docusign/{table_name}/glynac_organization_id={org_id}/processing_date={YYYY-MM-DD}/{table_name}.parquet`, and local raw/staging cleanup on success.
-- **API, HMAC Auth & Audit (`app/routers/`, `app/security/hmac_auth.py`, `app/services/audit_service.py`, `app/main.py`)**:
-  - Dual-key HMAC-SHA256 authentication (`coordinator` full access, `engineer` GET-only) with canonical string signing, timestamp freshness window, and nonce replay protection.
-  - Fire-and-forget non-blocking `AuditService.write_audit` recording all auth outcomes and API actions.
-- **Packaging (`Dockerfile`, `docker-compose.yml`, `Makefile`, `.env.example`, `README.md`)**:
-  - Single-image Dockerfile, `docker-compose.yml` with PostgreSQL + MinIO + healthcheck on `/api/health`, and signed request helper script.
+  - Enforced state machine (`PENDING -> FETCHING_ENVELOPES -> FETCHING_DETAILS -> NORMALIZING -> UPLOADING_TO_MINIO -> COMPLETED`, plus `FAILED`, `CANCELLED`, `CRASHED`).
+  - Background extraction saving atomic raw JSON pages (`data/{scan_id}/{envelopes,details,templates}`), batched detail checkpoints, per-page/item cancellation checks, independent background heartbeat task (`_heartbeat_loop`), startup recovery marking abandoned jobs `CRASHED`, and resume skipping completed pages/envelopes.
+- **Normalization & MinIO (`app/normalizers/`, `app/services/normalization_service.py`, `app/clients/minio_client.py`)**:
+  - `EnvelopeNormalizer`, `RecipientNormalizer`, `DocumentNormalizer`, and `TemplateNormalizer` with UTC timestamp coercion, typed integers/booleans, real nulls, no deduplication, and no PII masking.
+  - Explicit `pyarrow.Schema` per table so empty and populated Parquet files share identical schemas, atomic writes to `data/{scan_id}/normalized/`, canonical MinIO upload paths (`docusign/{table_name}/glynac_organization_id={org_id}/processing_date={YYYY-MM-DD}/{table_name}.parquet`), and post-upload cleanup (retaining local data on failure).
+- **API, HMAC Security & Audit (`app/routers/`, `app/security/hmac_auth.py`, `app/services/audit_service.py`, `app/main.py`)**:
+  - All `/api/scan/*`, `/api/normalization/*`, `/api/maintenance/*`, `/api/validate-credentials`, and `/api/audit/*` endpoints protected by `Depends(hmac_auth_required)`, plus unauthenticated `/api/health` and `/api/stats`.
+  - Dual-key HMAC-SHA256 verification (`coordinator` full access, `engineer` `GET`-only), `HMAC_CLIENT_CONFIG` client lookup (`unknown_client` rejected with `401`), timestamp freshness window (past & future), TTL-evicted `NonceStore` replay protection, configurable `HMAC_INCLUDE_QUERY_STRING`, and non-blocking fire-and-forget `AuditService.write_audit`.
+- **Packaging, Scripts & Docs (`Dockerfile`, `docker-compose.yml`, `deploy/nomad/docusign-master-service.nomad.hcl`, `Makefile`, `scripts/dev.ps1`, `scripts/sign_request.py`, `README.md`, `DESIGN.md`)**:
+  - Multi-stage non-root `Dockerfile`, Compose stack with Postgres + MinIO + one-shot migration + healthchecks, Nomad HCL template with Vault secrets, PowerShell helpers, and `.env.example`.
 
-## 2. What Was Tested & Confirmed Working
+## 2. How It Was Tested
 
-All 25 automated tests in the `pytest` suite (`tests/test_phase1_foundation.py` through `tests/test_phase5_api_hmac_and_audit.py`) were executed and passed using mocked DocuSign HTTP responses (`respx`), mocked MinIO SDK client calls, and an async SQLite database:
+- **Automated Test Suite (`python -m pytest --cov=app --cov-report=term-missing -v`)**:
+  - **45 passed, 0 failed, 0 skipped** across all 5 test modules (`test_phase1_foundation.py`, `test_phase2_resilience_and_api_client.py`, `test_phase3_extraction.py`, `test_phase4_normalization.py`, `test_phase5_api_hmac_and_audit.py`), achieving **89% overall statement coverage** (no module under 70%).
+  - All DocuSign HTTP calls were mocked with `respx` (`httpx`), MinIO SDK calls were mocked with `unittest.mock.MagicMock`, and database tests ran against async SQLite (`aiosqlite`) plus Alembic migrations on SQLite.
+- **Linter (`python -m ruff check app tests scripts`)**: Passed with 0 errors.
+- **Type Checker (`python -m mypy app`)**: Installed `mypy 2.4.1`, but execution on this Windows host was blocked by Windows Application Control policy (`ImportError: DLL load failed while importing internal: An Application Control policy has blocked this file`).
+- **Secrets Scan**: Verified `.env`, `keys/`, `*.pem`, and `*.key` are ignored in `.gitignore` and absent from `git ls-files` and `git log --all -p` (only synthetic unit-test fixture strings appear in test files).
+- **Smoke Scripts & Docker**: `scripts/smoke_phase2.py` and `scripts/smoke_phase4.py` were **not run** against live services because no DocuSign sandbox `.env` credentials exist locally, and Docker CLI/Daemon is not installed in this Windows environment so `docker build` / `docker compose up` were **not run**.
 
-- Production/staging fail-fast config validation, utilities (`deep_serialize`, `calculate_duration`, `build_pagination_info`, `Encrypter`), and Alembic `upgrade head` creating all 4 tables.
-- JWT Grant assertion signing/claims verification, token caching, `/oauth/userinfo` base URI resolution, and `consent_required` error handling.
-- Paging across multiple envelope pages, recipient/document/template calls, 429 `Retry-After` handling without consuming retry budget, 429 exhaustion, transient 502/503 retries, and scrubbed/capped DLQ persistence.
-- `JobService` credential encryption, stale-heartbeat crash detection, startup recovery, old job cleanup, `ExtractionService` background extraction to disk, and checkpoint-based resume skipping completed envelopes.
-- All 4 normalizers, Parquet serialization/readback via `pyarrow`, canonical MinIO key path generation, and cleanup after upload.
-- FastAPI endpoints (`/api/health`, `/api/stats`, `/api/validate-credentials`, `/api/scan/*`, `/api/normalization/*`, `/api/maintenance/*`, `/api/audit/*`), dual-key HMAC enforcement (missing header, expired timestamp, invalid signature, replayed nonce, engineer GET-only 403), and fire-and-forget audit log persistence.
+## 3. What Works
 
-## 3. What Is Incomplete / Requires External Infrastructure
+- Config validation (fail-fast in staging/production), Fernet encryption, structured JSON secret-redacting logging, and Alembic schema migrations.
+- DocuSign JWT signing, near-expiry token caching, `/oauth/userinfo` resolution, envelope/template paging, automatic `401` single refresh, `429 Retry-After` sleeps without consuming retry budget, transient `503` retries, and scrubbed/capped DLQ persistence.
+- Background scan execution, independent background heartbeat task during `429` waits, state machine transition enforcement, atomic local JSON writes, batched detail checkpoints, clean cancellation, crash detection, and checkpoint-based resume.
+- All 4 normalizers, explicit `pyarrow` schemas (empty and non-empty Parquet round-trips), MinIO canonical key uploads, post-upload cleanup, and failure retention.
+- FastAPI routers, dual-key HMAC authentication, query-string signing toggle, replay protection, non-blocking audit logging, and `/api/health` 503 degradation checks.
 
-- **Live DocuSign Sandbox Integration**: Tested against `respx` HTTP mocks rather than a live `account-d.docusign.com` sandbox account (no sandbox Integration Key, User ID, or RSA keypair was provided in this environment).
-- **Docker Compose / Live PostgreSQL & MinIO Verification**: `docker` is not installed in the local Windows build environment, so `docker compose up --build` against live PostgreSQL 16 and MinIO containers was not executed here and should be verified in a Docker-enabled environment.
-- **Distributed Multi-Worker Nonce Store**: `NonceStore` is currently an in-memory TTL store; this fits the single-task-per-environment deployment model in `DESIGN.md` §10.9, but would need a PostgreSQL-backed or shared store if horizontally scaled to multiple API replicas.
+## 4. What Is Incomplete or Untested
+
+- **Live DocuSign Developer Sandbox (`account-d.docusign.com`)**: `scripts/smoke_phase2.py` and `scripts/smoke_phase4.py` must be executed once real sandbox credentials are added to `.env`.
+- **Live PostgreSQL 16 + MinIO via Docker Compose**: `docker build`, `docker compose up --build`, `alembic upgrade head` against PostgreSQL, and `GET /api/health` inside containers must be verified on a Docker-enabled host.
+- **Static Type Checking (`mypy app`)**: Blocked by Windows Application Control on this machine; run `mypy app` inside Linux/CI or Docker to confirm type cleanliness.
+
+## 5. Known Limitations
+
+- **Single-Instance `NonceStore`**: Replay protection uses an in-memory TTL dictionary; horizontal scaling across multiple API replicas requires replacing `NonceStore` with a shared Redis or PostgreSQL table.
+- **Windows `pycryptodome` Native DLL Fallback**: Windows Application Control blocks `Crypto.Util._cpuid_c.pyd` when `minio` eagerly imports `MinioAdmin`; `app/clients/minio_client.py` applies a `win32`-only `minio.crypto` stub with a logged warning (never activated on Linux/Docker).
+- **`EnvelopeNormalizer` `custom_fields` Representation**: Custom fields are stored as a JSON string in `envelopes.custom_fields` rather than a separate normalized child table.
+
+## 6. Items to Confirm With the Coordinator Team
+
+1. **Canonical Signing Format**: Confirm `METHOD\nPATH\nTIMESTAMP\nNONCE\nSHA256(BODY)` with lowercase hex HMAC-SHA256 in `X-DS-Signature`.
+2. **Query String Inclusion (`HMAC_INCLUDE_QUERY_STRING`)**: Default is `false` (`PATH` excludes `?query`). Confirm whether Coordinator signs path-only (`false`) or path+query (`true`).
+3. **Timestamp Format & Window**: Confirm Unix epoch seconds in `X-DS-Timestamp` and the `±300s` (`HMAC_SIGNATURE_MAX_AGE`) freshness window.
+4. **Client IDs & Shared Secrets**: Agree on `HMAC_CLIENT_CONFIG` client IDs (e.g., `coordinator-1`, `engineer-1`) and exchange `HMAC_SECRET_KEY_CORE` / `HMAC_SECRET_KEY_ENGINEER` out-of-band.
+5. **MinIO Bucket & Credentials**: Confirm target `MINIO_BUCKET`, endpoint (`MINIO_ENDPOINT`), TLS (`MINIO_SECURE`), and read/write credentials for picking up `docusign/{table}/glynac_organization_id={org_id}/processing_date={YYYY-MM-DD}/{table}.parquet`.

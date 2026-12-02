@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from app.utils.serialization import deep_serialize
@@ -38,7 +38,7 @@ def parse_utc_datetime(value: Any) -> datetime | None:
     if cleaned is None:
         return None
     if isinstance(cleaned, datetime):
-        return cleaned.astimezone(timezone.utc) if cleaned.tzinfo else cleaned.replace(tzinfo=timezone.utc)
+        return cleaned.astimezone(UTC) if cleaned.tzinfo else cleaned.replace(tzinfo=UTC)
     if isinstance(cleaned, str):
         raw = cleaned.strip()
         if raw.endswith("Z"):
@@ -47,7 +47,7 @@ def parse_utc_datetime(value: Any) -> datetime | None:
             dt = datetime.fromisoformat(raw)
         except ValueError:
             return None
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
     return None
 
 

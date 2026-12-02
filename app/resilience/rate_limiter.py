@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -32,8 +32,8 @@ def parse_retry_after(response: httpx.Response, default_delay: float = 60.0) -> 
         try:
             dt = parsedate_to_datetime(raw_stripped)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                dt = dt.replace(tzinfo=UTC)
+            delta = (dt - datetime.now(UTC)).total_seconds()
             return max(0.0, delta)
         except Exception:
             pass

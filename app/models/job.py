@@ -165,7 +165,7 @@ class Job(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
-    checkpoints: Mapped[list["JobCheckpoint"]] = relationship(
+    checkpoints: Mapped[list[JobCheckpoint]] = relationship(
         "JobCheckpoint",
         back_populates="job",
         cascade="all, delete-orphan",

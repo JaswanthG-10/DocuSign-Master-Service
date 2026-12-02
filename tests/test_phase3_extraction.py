@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +57,7 @@ async def test_credentials_never_appear_in_stored_job_row(
     job = await job_svc.create_job(
         scan_id="scan-sec-1",
         organization_id="org-1",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         request_config={
             "organization_id": "org-1",
             "credentials": creds.model_dump(),
@@ -91,7 +91,7 @@ async def test_invalid_state_transitions_rejected(
     await job_svc.create_job(
         scan_id="scan-sm-1",
         organization_id="org-1",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         session=db_session,
     )
 
@@ -123,19 +123,19 @@ async def test_stale_heartbeat_flagged_crashed_and_fresh_not_flagged(
     await job_svc.create_job(
         scan_id="scan-stale",
         organization_id="org-1",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         session=db_session,
     )
     await job_svc.update_job_status("scan-stale", JobStatus.FETCHING_ENVELOPES, session=db_session)
     await job_svc.update_job_status("scan-stale", JobStatus.FETCHING_DETAILS, session=db_session)
     stale_row = await db_session.get(Job, "scan-stale")
     assert stale_row is not None
-    stale_row.last_heartbeat = datetime.now(timezone.utc) - timedelta(minutes=30)
+    stale_row.last_heartbeat = datetime.now(UTC) - timedelta(minutes=30)
 
     await job_svc.create_job(
         scan_id="scan-fresh",
         organization_id="org-1",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         session=db_session,
     )
     await job_svc.update_job_status("scan-fresh", JobStatus.FETCHING_ENVELOPES, session=db_session)
@@ -255,7 +255,7 @@ async def test_happy_path_3_envelope_pages_and_per_page_checkpoints(
             job = await extractor.start_scan(
                 ScanStartRequest(
                     organization_id="org-42",
-                    date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
                     auto_normalize=False,
                 )
             )
@@ -301,7 +301,7 @@ async def test_crash_mid_details_then_resume_skips_completed_envelopes(
     await job_svc.create_job(
         scan_id=scan_id,
         organization_id="org-res",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         request_config={"include_templates": True, "auto_normalize": False},
     )
 
@@ -434,7 +434,7 @@ async def test_cancel_mid_run_stops_cleanly(
             started_job = await extractor.start_scan(
                 ScanStartRequest(
                     organization_id="org-cancel",
-                    date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
                     auto_normalize=False,
                 )
             )
@@ -455,7 +455,7 @@ async def test_startup_recovery_and_cleanup_old_jobs(
     await job_svc.create_job(
         scan_id="scan-abandoned",
         organization_id="org-1",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         session=db_session,
     )
     await job_svc.update_job_status("scan-abandoned", JobStatus.FETCHING_ENVELOPES, session=db_session)
@@ -470,7 +470,7 @@ async def test_startup_recovery_and_cleanup_old_jobs(
 
     old_job = await db_session.get(Job, "scan-abandoned")
     assert old_job is not None
-    old_job.created_at = datetime.now(timezone.utc) - timedelta(days=45)
+    old_job.created_at = datetime.now(UTC) - timedelta(days=45)
     await db_session.commit()
 
     deleted_count = await job_svc.cleanup_old_jobs(days_old=30, session=db_session)
@@ -485,7 +485,9 @@ async def test_permanent_503_on_details_fails_job_and_writes_dlq(
 ) -> None:
     """Persistent 503 during details fetch ends job in FAILED with error and creates scrubbed DLQ row."""
     from unittest.mock import AsyncMock
+
     from sqlalchemy import select
+
     from app.models.dlq import FailedExternalCall
 
     monkeypatch.setattr("app.resilience.retry.asyncio.sleep", AsyncMock())
@@ -522,7 +524,7 @@ async def test_permanent_503_on_details_fails_job_and_writes_dlq(
             job = await extractor.start_scan(
                 ScanStartRequest(
                     organization_id="org-dlq",
-                    date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
                     auto_normalize=False,
                 )
             )
@@ -581,7 +583,7 @@ async def test_remove_scan_blocked_when_active_and_succeeds_for_terminal_states(
     await job_svc.create_job(
         scan_id="scan-rm-active",
         organization_id="org-1",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         session=db_session,
     )
     await job_svc.update_job_status("scan-rm-active", JobStatus.FETCHING_ENVELOPES, session=db_session)
@@ -594,7 +596,7 @@ async def test_remove_scan_blocked_when_active_and_succeeds_for_terminal_states(
         await job_svc.create_job(
             scan_id=sid,
             organization_id="org-1",
-            date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
             session=db_session,
         )
         await job_svc.update_job_status(sid, JobStatus.FETCHING_ENVELOPES, session=db_session)
@@ -613,3 +615,105 @@ async def test_remove_scan_blocked_when_active_and_succeeds_for_terminal_states(
         await extractor.remove_scan(sid)
         assert await job_svc.get_job(sid, session=db_session) is None
         assert not (Path(test_settings.DATA_DIR) / sid).exists()
+
+
+@pytest.mark.asyncio
+async def test_background_heartbeat_keeps_429_sleeping_job_alive_and_dead_worker_crashes(
+    test_settings: Settings, db_session: AsyncSession
+) -> None:
+    """Background heartbeat runs independently during a 429 wait, stops on finish, and dead workers crash."""
+    import asyncio
+
+    fast_hb_settings = test_settings.model_copy(
+        update={"HEARTBEAT_INTERVAL_SECONDS": 0.05, "CRASH_TIMEOUT_MINUTES": 1}
+    )
+
+    with respx.mock() as mock:
+        _mock_auth(mock)
+        api_base = "https://demo.docusign.net/restapi/v2.1/accounts/acct-1"
+        observed_heartbeats: list[datetime] = []
+
+        # First call returns 429 with Retry-After=0.25s; second returns 1 envelope
+        mock.get(f"{api_base}/envelopes").mock(
+            side_effect=[
+                httpx.Response(429, headers={"Retry-After": "0.25"}),
+                httpx.Response(
+                    200,
+                    json={
+                        "resultSetSize": "0",
+                        "totalSetSize": "0",
+                        "startPosition": "0",
+                        "endPosition": "0",
+                        "envelopes": [],
+                    },
+                ),
+            ]
+        )
+        mock.get(f"{api_base}/templates").mock(
+            return_value=httpx.Response(200, json={"envelopeTemplates": []})
+        )
+
+        async with httpx.AsyncClient() as http_client:
+            auth = DocuSignAuthClient(settings=fast_hb_settings, http_client=http_client)
+            api = DocuSignAPIClient(
+                settings=fast_hb_settings, http_client=http_client, auth_client=auth
+            )
+            job_svc = JobService(settings=fast_hb_settings)
+            orig_hb = job_svc.update_heartbeat
+
+            async def _spy_hb(scan_id: str, session: AsyncSession | None = None) -> None:
+                await orig_hb(scan_id, session=session)
+                j = await job_svc.get_job(scan_id)
+                if j and j.last_heartbeat:
+                    observed_heartbeats.append(j.last_heartbeat)
+
+            job_svc.update_heartbeat = _spy_hb  # type: ignore[method-assign]
+
+            extractor = ExtractionService(
+                settings=fast_hb_settings,
+                job_service=job_svc,
+                auth_client=auth,
+                api_client=api,
+            )
+            job = await extractor.start_scan(
+                ScanStartRequest(
+                    organization_id="org-hb",
+                    date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
+                    auto_normalize=False,
+                )
+            )
+            await asyncio.sleep(0.18)
+            # While blocked in 429 sleep, job must NOT be flagged crashed and heartbeats fired
+            crashed_during_429 = await job_svc.detect_crashed_jobs(timeout_minutes=1)
+            assert job.id not in crashed_during_429
+
+            await extractor.wait_for_task(job.id)
+            assert len(observed_heartbeats) >= 2
+
+            # Once finished, heartbeat task stopped and update_heartbeat does not touch finished job
+            finished = await job_svc.get_job(job.id)
+            assert finished is not None and finished.status == JobStatus.COMPLETED.value
+            final_hb = finished.last_heartbeat
+            await asyncio.sleep(0.08)
+            await orig_hb(job.id)
+            rechecked = await job_svc.get_job(job.id)
+            assert rechecked is not None and rechecked.last_heartbeat == final_hb
+
+    # Dead worker simulation: in-progress job whose worker died has stale heartbeat -> CRASHED
+    dead_svc = JobService(settings=fast_hb_settings)
+    await dead_svc.create_job(
+        scan_id="scan-dead-worker",
+        organization_id="org-hb",
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
+        session=db_session,
+    )
+    await dead_svc.update_job_status(
+        "scan-dead-worker", JobStatus.FETCHING_ENVELOPES, session=db_session
+    )
+    row = await db_session.get(Job, "scan-dead-worker")
+    assert row is not None
+    row.last_heartbeat = datetime.now(UTC) - timedelta(minutes=5)
+    await db_session.commit()
+    assert await dead_svc.detect_crashed_jobs(timeout_minutes=1, session=db_session) == [
+        "scan-dead-worker"
+    ]

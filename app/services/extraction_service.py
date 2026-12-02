@@ -63,7 +63,7 @@ class ExtractionService:
         job_service: JobService | None = None,
         auth_client: DocuSignAuthClient | None = None,
         api_client: DocuSignAPIClient | None = None,
-        normalization_service: "NormalizationService | None" = None,
+        normalization_service: NormalizationService | None = None,
         detail_checkpoint_batch_size: int | None = None,
     ) -> None:
         self._settings = settings or get_settings()
@@ -81,7 +81,7 @@ class ExtractionService:
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_flags: set[str] = set()
 
-    def set_normalization_service(self, service: "NormalizationService") -> None:
+    def set_normalization_service(self, service: NormalizationService) -> None:
         """Attach NormalizationService after construction if needed."""
         self._normalization_service = service
 
@@ -224,6 +224,27 @@ class ExtractionService:
 
         return await asyncio.to_thread(_read_ids)
 
+    async def _heartbeat_loop(
+        self,
+        scan_id: str,
+        stop_event: asyncio.Event,
+        interval_seconds: float,
+    ) -> None:
+        """Periodically refresh job heartbeat independently of page/item progress."""
+        interval = max(0.01, float(interval_seconds))
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                break
+            except TimeoutError:
+                pass
+            if stop_event.is_set():
+                break
+            try:
+                await self._job_service.update_heartbeat(scan_id)
+            except Exception as exc:
+                logger.warning("Background heartbeat update failed for %s: %s", scan_id, exc)
+
     async def _execute_scan(
         self,
         scan_id: str,
@@ -231,10 +252,21 @@ class ExtractionService:
         resume: bool = False,
     ) -> None:
         """Background extraction pipeline: auth -> envelopes -> details -> templates -> normalize/upload."""
+        hb_stop = asyncio.Event()
+        hb_task: asyncio.Task[None] | None = None
         try:
             job = await self._job_service.get_job(scan_id)
             if job is None:
                 return
+
+            hb_task = asyncio.create_task(
+                self._heartbeat_loop(
+                    scan_id=scan_id,
+                    stop_event=hb_stop,
+                    interval_seconds=self._settings.HEARTBEAT_INTERVAL_SECONDS,
+                ),
+                name=f"docusign-heartbeat-{scan_id}",
+            )
 
             creds = credentials or self._job_service.decrypt_credentials(
                 job.encrypted_credentials
@@ -499,3 +531,10 @@ class ExtractionService:
                 return
             logger.exception("Scan %s failed: %s", scan_id, exc)
             await self._job_service.fail_job(scan_id, str(exc))
+        finally:
+            hb_stop.set()
+            if hb_task is not None:
+                try:
+                    await hb_task
+                except asyncio.CancelledError:
+                    pass

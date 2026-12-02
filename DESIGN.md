@@ -339,3 +339,15 @@ Single Docker image, deployed to Nomad in dev/stage/prod, one task per environme
 - `calculate_duration(start, end)` — ISO datetime diff in seconds for job duration reporting
 - `build_pagination_info(page, page_size, total)` — standard pagination envelope
 - `Encrypter` — optional Fernet-based symmetric encryption utility for any sensitive config blob (e.g. the JWT signing private key) that must be stored at rest
+
+---
+
+## 11. Deviations and Decisions
+
+The following implementation decisions resolve ambiguities or operational details from the original specification above:
+
+1. **Heartbeat Mechanism**: Early prototypes updated `last_heartbeat` per page and per item. The final implementation runs an independent background heartbeat coroutine (`ExtractionService._heartbeat_loop`, interval `HEARTBEAT_INTERVAL_SECONDS=30`) for the full duration of `_execute_scan` so jobs waiting inside long `429 Retry-After` sleeps remain alive, while stopping unconditionally on completion, failure, or cancellation (`JobService.update_heartbeat` also ignores non-active jobs).
+2. **In-Memory Nonce Store (Single-Instance Only)**: `NonceStore` in `app/security/hmac_auth.py` tracks `(client_id, nonce)` pairs in an in-memory TTL dictionary (pruning expired entries). This aligns with the single-task-per-environment Nomad layout in §10.9; horizontal multi-replica scaling would require a shared Redis or PostgreSQL nonce store.
+3. **Query-String Signing (`HMAC_INCLUDE_QUERY_STRING`)**: Canonical `PATH` defaults to `request.url.path` without query string (`HMAC_INCLUDE_QUERY_STRING=false`), and can be toggled to include `?query` (`HMAC_INCLUDE_QUERY_STRING=true`). Both `sign_hmac_headers` and `scripts/sign_request.py` honor this setting consistently.
+4. **Envelope `custom_fields` Storage**: `EnvelopeNormalizer` serializes `customFields` into a JSON string column (`custom_fields`) on the `envelopes` table rather than creating a separate `envelope_custom_fields` table, keeping a single flat table per object type.
+5. **Startup Recovery Default**: On application startup, `ExtractionService.recover_on_startup()` marks jobs left in in-progress states as `CRASHED` (`AUTO_RESUME_CRASHED_ON_STARTUP=false`) so operators or the Coordinator can inspect or resume them explicitly; setting `AUTO_RESUME_CRASHED_ON_STARTUP=true` enables automatic resume.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -143,7 +143,7 @@ class AuditService:
     ) -> dict[str, Any]:
         """Compute rolling-window audit counts by outcome, category, and event_type."""
         safe_window = max(1, window_minutes)
-        cutoff = datetime.now(timezone.utc) - timedelta(minutes=safe_window)
+        cutoff = datetime.now(UTC) - timedelta(minutes=safe_window)
 
         async def _apply(s: AsyncSession) -> dict[str, Any]:
             outcome_rows = (

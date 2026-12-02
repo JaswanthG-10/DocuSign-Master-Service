@@ -59,6 +59,12 @@ def test_settings(tmp_path: Path, rsa_keypair_pem: tuple[str, str]) -> Settings:
         HMAC_SECRET_KEY_CORE="core-super-secret-key-for-tests-1234",
         HMAC_SECRET_KEY_ENGINEER="engineer-super-secret-key-for-tests-5678",
         HMAC_SIGNATURE_MAX_AGE=300,
+        HMAC_CLIENT_CONFIG={
+            "coord-1": "coordinator",
+            "coordinator-1": "coordinator",
+            "eng-1": "engineer",
+            "engineer-1": "engineer",
+        },
         MINIO_ENDPOINT="localhost:9000",
         MINIO_BUCKET="docusign-test",
         MINIO_ACCESS_KEY="test-access-key",

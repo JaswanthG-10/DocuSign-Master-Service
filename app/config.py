@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     DEBUG: bool = False
     DATA_DIR: str = "./data"
-    HEARTBEAT_INTERVAL_SECONDS: int = 30
+    HEARTBEAT_INTERVAL_SECONDS: float = 30.0
     CRASH_TIMEOUT_MINUTES: int = 15
     DETAIL_CHECKPOINT_BATCH_SIZE: int = 10
     AUTO_RESUME_CRASHED_ON_STARTUP: bool = False
@@ -99,7 +99,15 @@ class Settings(BaseSettings):
     HMAC_SECRET_KEY_CORE: str = ""
     HMAC_SECRET_KEY_ENGINEER: str = ""
     HMAC_SIGNATURE_MAX_AGE: int = 300
-    HMAC_CLIENT_CONFIG: dict[str, Any] = Field(default_factory=dict)
+    HMAC_INCLUDE_QUERY_STRING: bool = False
+    HMAC_CLIENT_CONFIG: dict[str, Any] = Field(
+        default_factory=lambda: {
+            "coordinator-1": "coordinator",
+            "coordinator": "coordinator",
+            "engineer-1": "engineer",
+            "engineer": "engineer",
+        }
+    )
 
     # --- Encryption ---
     ENCRYPTION_KEY: str = ""
@@ -159,8 +167,12 @@ class Settings(BaseSettings):
         raise ValueError("HMAC_CLIENT_CONFIG must be a dict or JSON object string.")
 
     @model_validator(mode="after")
-    def validate_strict_environment(self) -> "Settings":
-        """Fail fast in staging/production when insecure or placeholder config is detected."""
+    def validate_strict_environment(self) -> Settings:
+        """Validate timing invariants and fail fast in staging/production on insecure config."""
+        if self.CRASH_TIMEOUT_MINUTES * 60 <= self.HEARTBEAT_INTERVAL_SECONDS:
+            raise ValueError(
+                "CRASH_TIMEOUT_MINUTES * 60 must be strictly greater than HEARTBEAT_INTERVAL_SECONDS."
+            )
         if self.APP_ENV in {"staging", "production"}:
             errors: list[str] = []
             if self.DEBUG:

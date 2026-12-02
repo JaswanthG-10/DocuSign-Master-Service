@@ -9,19 +9,25 @@ from __future__ import annotations
 
 import asyncio
 import io
-from datetime import datetime, timedelta, timezone
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-import pyarrow.parquet as pq
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-from app.clients.docusign_api import DocuSignAPIClient
-from app.clients.docusign_auth import DocuSignAuthClient
-from app.clients.minio_client import MinIOClient
-from app.config import get_settings
-from app.db import Base, get_engine
-from app.schemas.scan import ScanStartRequest
-from app.services.extraction_service import ExtractionService
-from app.services.job_service import JobService
-from app.services.normalization_service import NormalizationService
+import pyarrow.parquet as pq  # noqa: E402
+
+from app.clients.docusign_api import DocuSignAPIClient  # noqa: E402
+from app.clients.docusign_auth import DocuSignAuthClient  # noqa: E402
+from app.clients.minio_client import MinIOClient  # noqa: E402
+from app.config import get_settings  # noqa: E402
+from app.db import Base, get_engine  # noqa: E402
+from app.schemas.scan import ScanStartRequest  # noqa: E402
+from app.services.extraction_service import ExtractionService  # noqa: E402
+from app.services.job_service import JobService  # noqa: E402
+from app.services.normalization_service import NormalizationService  # noqa: E402
 
 
 async def main() -> None:
@@ -48,7 +54,7 @@ async def main() -> None:
     )
 
     org_id = settings.DOCUSIGN_USER_ID or "smoke-org"
-    from_date = datetime.now(timezone.utc) - timedelta(days=30)
+    from_date = datetime.now(UTC) - timedelta(days=30)
 
     job = await extractor.start_scan(
         ScanStartRequest(

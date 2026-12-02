@@ -1,190 +1,261 @@
 # DocuSign Master Service
 
-A FastAPI microservice that extracts envelope, recipient, document, and template data from the DocuSign eSignature REST API v2.1 on demand, normalizes nested objects into flat relational tables (`envelopes`, `recipients`, `documents`, `templates`), writes them as Parquet (or JSON), and uploads them to MinIO.
+A FastAPI microservice that extracts envelope, recipient, document, and template data from the DocuSign eSignature REST API v2.1 on demand, normalizes nested objects into typed flat tables (`envelopes`, `recipients`, `documents`, `templates`), writes them as Parquet (or JSON), and uploads them to MinIO.
 
-A separate **Coordinator** service drives extraction via HMAC-SHA256 signed HTTP requests. This service intentionally does **not** schedule runs, perform deduplication/change detection, or mask/redact PII.
+A separate **Coordinator** system triggers and monitors runs via HMAC-SHA256 signed HTTP requests. This service intentionally does **not** schedule runs, perform deduplication/change detection, or mask/redact PII.
 
 ---
 
-## 1. Architecture & Layout
+## 1. Architecture
 
 ```text
-app/
-  main.py                  # FastAPI entrypoint + lifespan startup crash recovery
-  config.py                # Pydantic BaseSettings + staging/prod fail-fast validation
-  db.py                    # Async SQLAlchemy 2.x engine + session dependency
-  dependencies.py          # Dependency injection providers
-  logging_config.py        # Structured JSON logging with secret redaction
-  models/                  # Job, JobCheckpoint, AuditLog, FailedExternalCall
-  schemas/                 # Pydantic request/response schemas
-  routers/                 # scan, normalization, maintenance, credentials, health, audit
-  services/                # JobService, ExtractionService, NormalizationService, AuditService
-  clients/                 # DocuSignAuthClient, DocuSignAPIClient, MinIOClient
-  normalizers/             # EnvelopeNormalizer, RecipientNormalizer, DocumentNormalizer, TemplateNormalizer
-  resilience/              # rate_limiter.py (429), retry.py (transient), dlq.py (scrubbed DLQ)
-  security/hmac_auth.py    # Dual-key HMAC-SHA256 dependency, timestamp check, nonce replay protection
-  utils/                   # deep_serialize, calculate_duration, build_pagination_info, Encrypter
-alembic/                   # Database migrations
-scripts/sign_request.py    # CLI helper for sending HMAC-signed requests
-tests/                     # Mocked pytest suite covering Phases 1-5
++-----------------------+        HMAC-SHA256 Signed HTTP        +------------------------------+
+|  Coordinator Service  | ------------------------------------> |  DocuSign Master Service     |
+|  (or Engineer GETs)   |   X-DS-Signature, X-DS-Timestamp,     |  (FastAPI + Async SQLAlchemy)|
++-----------------------+   X-DS-Client-ID, X-DS-Nonce          +--------------+---------------+
+                                                                               |
+         +---------------------------------+-----------------------------------+
+         |                                 |                                   |
+         v                                 v                                   v
++-----------------+               +------------------+                +------------------+
+| DocuSign OAuth  |               | PostgreSQL       |                | Local Staging    |
+| & eSignature    |               | - jobs           |                | data/{scan_id}/  |
+| REST API v2.1   |               | - job_checkpoints|                |  envelopes/      |
+| (429 + retry)   |               | - audit_logs     |                |  details/        |
++-----------------+               | - failed_ext...  |                |  templates/      |
+                                  +------------------+                |  normalized/     |
+                                                                      +--------+---------+
+                                                                               |
+                                                                               v
+                                                                      +------------------+
+                                                                      | MinIO (Parquet)  |
+                                                                      | docusign/{table}/|
+                                                                      +------------------+
 ```
 
 ---
 
-## 2. Obtaining DocuSign Sandbox Credentials (JWT Grant)
+## 2. Prerequisites
 
-To connect to a real DocuSign Developer Sandbox account:
-
-1. **Create a free Developer account** at [https://developers.docusign.com/](https://developers.docusign.com/).
-2. In DocuSign Admin, open **Settings -> Apps and Keys** (sandbox auth server is `account-d.docusign.com`).
-3. **Copy your User ID** (labeled *User ID* / *API Username* — a UUID) -> set as `DOCUSIGN_USER_ID`.
-4. **Create an App and Integration Key**:
-   - Click **Add App and Integration Key**, name it (e.g., `docusign-master-service`).
-   - Copy the **Integration Key** (UUID) -> set as `DOCUSIGN_INTEGRATION_KEY`.
-5. **Generate an RSA Keypair**:
-   - Under **Service Integration -> RSA Keypairs**, click **Generate RSA**.
-   - Save the private key PEM into `./keys/docusign_private.pem` (or set `DOCUSIGN_PRIVATE_KEY` with `\n`-escaped newlines) -> set `DOCUSIGN_PRIVATE_KEY_PATH=./keys/docusign_private.pem`.
-6. **Add a Redirect URI** (required once for consent), e.g. `https://localhost/callback`, and save the app.
-7. **Grant one-time JWT Consent** for the `signature impersonation` scope by opening this URL in your browser (replace `<INTEGRATION_KEY>` and `<REDIRECT_URI>`):
-   ```text
-   https://account-d.docusign.com/oauth/auth?response_type=code&scope=signature%20impersonation&client_id=<INTEGRATION_KEY>&redirect_uri=<REDIRECT_URI>
-   ```
-   Log in and click **Allow Access**. You only need to do this once per user/integration key.
-8. Set `DOCUSIGN_AUTH_SERVER=account-d.docusign.com` for Sandbox (or `account.docusign.com` for Production).
+- Python 3.11+ (tested on Windows Python 3.14.2; Docker image uses `python:3.11-slim`)
+- Docker & Docker Compose (for containerized Postgres + MinIO + migrations + app)
+- A DocuSign Developer Sandbox account ([https://developers.docusign.com/](https://developers.docusign.com/)) for live extraction
 
 ---
 
-## 3. Generating HMAC & Encryption Secrets
+## 3. Obtaining DocuSign Sandbox Credentials (JWT Grant)
 
-Generate cryptographically random secrets for `.env`:
+1. Sign up for a free **DocuSign Developer** account at [https://developers.docusign.com/](https://developers.docusign.com/).
+2. Log into DocuSign Admin (**Settings -> Apps and Keys**).
+3. Copy your **User ID** (API Username GUID) -> set `DOCUSIGN_USER_ID` in `.env`.
+4. Click **Add App and Integration Key** and copy the **Integration Key** (Client ID GUID) -> set `DOCUSIGN_INTEGRATION_KEY` in `.env`.
+5. Under **Service Integration -> RSA Keypairs**, click **Generate RSA**, save the private key to `./keys/docusign_private.pem`, and set `DOCUSIGN_PRIVATE_KEY_PATH=./keys/docusign_private.pem` (or inline it as `DOCUSIGN_PRIVATE_KEY` with `\n`-escaped newlines).
+6. Under **Additional settings -> Redirect URIs**, add `https://localhost/callback` and save the app.
+7. Grant **one-time JWT consent** for `signature impersonation` by opening this URL in your browser (replace `<INTEGRATION_KEY>`):
+   ```text
+   https://account-d.docusign.com/oauth/auth?response_type=code&scope=signature%20impersonation&client_id=<INTEGRATION_KEY>&redirect_uri=https://localhost/callback
+   ```
+   Log in and click **Allow Access**.
+8. Set `DOCUSIGN_AUTH_SERVER=account-d.docusign.com` for Sandbox (`account.docusign.com` for Production).
 
-```bash
-# Coordinator HMAC secret (GET/POST/DELETE)
+---
+
+## 4. Generating HMAC Secrets & Fernet Encryption Key
+
+Run these commands to populate `.env`:
+
+```powershell
+# Coordinator HMAC secret (GET / POST / DELETE)
 python -c "import secrets; print(secrets.token_hex(32))"
 
 # Engineer read-only HMAC secret (GET only)
 python -c "import secrets; print(secrets.token_hex(32))"
 
-# Fernet encryption key (for encrypting per-job credentials at rest)
+# Fernet key (encrypts per-scan credentials at rest if passed per request)
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
 ---
 
-## 4. Setup & Running
+## 5. Running the Service
 
-### Option A: Docker Compose (App + PostgreSQL + MinIO)
+### Option A: With Docker Compose (Recommended)
 
-```bash
-cp .env.example .env
-# Edit .env with your DocuSign, HMAC, MinIO, and Postgres settings
+```powershell
+Copy-Item .env.example .env
+# Edit .env with your Postgres, MinIO, HMAC, Fernet, and DocuSign values
 docker compose up --build -d
 ```
 
-The container automatically runs `alembic upgrade head` on startup and exposes the API on `http://localhost:8000`.
-Docker Compose configures a healthcheck against `GET /api/health` (verifying both PostgreSQL and MinIO connectivity). MinIO Console is available on `http://localhost:9001`.
+Compose starts:
+1. `postgres` (with `pg_isready` healthcheck)
+2. `minio` (ports `9000` API, `9001` Console)
+3. `migrate` (one-shot `alembic upgrade head` waiting on `postgres` healthy)
+4. `app` (FastAPI on `http://localhost:8000` with healthcheck on `GET /api/health`)
 
-### Option B: Local Development
+On Windows PowerShell you can use `.\scripts\dev.ps1`:
+```powershell
+.\scripts\dev.ps1 up
+.\scripts\dev.ps1 logs
+.\scripts\dev.ps1 down
+```
 
-```bash
+### Option B: Without Docker (Local Python)
+
+Ensure PostgreSQL and MinIO are running and `.env` points to them (`localhost:5432` and `localhost:9000`), then:
+
+```powershell
 python -m pip install -r requirements.txt
-cp .env.example .env
-alembic upgrade head
+Copy-Item .env.example .env
+python -m alembic upgrade head
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-Or via `Makefile`:
-```bash
-make install
-make migrate
-make run
+Or using `.\scripts\dev.ps1` / `Makefile`:
+- `.\scripts\dev.ps1 migrate` (`make migrate`)
+- `.\scripts\dev.ps1 test` (`make test`)
+- `.\scripts\dev.ps1 lint` (`make lint`)
+- `.\scripts\dev.ps1 smoke` (`make smoke`)
+
+---
+
+## 6. Request Signing & `scripts/sign_request.py`
+
+All endpoints under `/api` except `/api/health` and `/api/stats` require 4 HMAC headers:
+- `X-DS-Signature`: lowercase hex HMAC-SHA256 of canonical string
+- `X-DS-Timestamp`: Unix epoch seconds (must be within `±HMAC_SIGNATURE_MAX_AGE` seconds)
+- `X-DS-Client-ID`: client ID registered in `HMAC_CLIENT_CONFIG` (unregistered clients get `401 unknown_client`)
+- `X-DS-Nonce`: unique nonce per request (replays within the window get `401 replay`; expired nonces are pruned from the in-memory TTL store — multi-instance deployments require a shared store)
+
+**Canonical string:**
+```text
+METHOD\nPATH\nTIMESTAMP\nNONCE\nSHA256(BODY)
+```
+> **Coordinator team confirmation note:** By default `HMAC_INCLUDE_QUERY_STRING=false`, so `PATH` is the URL path **without** the query string (e.g., `/api/scan/list`). Set `HMAC_INCLUDE_QUERY_STRING=true` if the Coordinator signs `path?query`. Both the server middleware, `sign_hmac_headers`, and `scripts/sign_request.py` follow this flag identically.
+
+### Using `scripts/sign_request.py` (reads `.env` automatically)
+
+```powershell
+# GET request
+python scripts/sign_request.py GET /api/scan/list
+
+# POST with JSON file (recommended in PowerShell to avoid quoting issues)
+'{"organization_id":"org_123","date_range_from":"2026-01-01T00:00:00Z"}' | Set-Content payload.json -Encoding utf8
+python scripts/sign_request.py POST /api/scan/start --body-file payload.json
+
+# POST with inline JSON in PowerShell (wrap JSON in single quotes and escape inner quotes if needed)
+python scripts/sign_request.py POST /api/scan/start '{\"organization_id\":\"org_123\",\"date_range_from\":\"2026-01-01T00:00:00Z\"}'
+```
+
+### Python Signing Example
+
+```python
+import hashlib, hmac, time, uuid, httpx
+
+SECRET = "your-coordinator-hmac-secret"
+CLIENT_ID = "coordinator-1"
+METHOD = "POST"
+PATH = "/api/scan/start"
+BODY = b'{"organization_id":"org_123","date_range_from":"2026-01-01T00:00:00Z"}'
+
+ts = str(int(time.time()))
+nonce = uuid.uuid4().hex
+canonical = f"{METHOD}\n{PATH}\n{ts}\n{nonce}\n{hashlib.sha256(BODY).hexdigest()}"
+sig = hmac.new(SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+
+resp = httpx.post(
+    f"http://localhost:8000{PATH}",
+    content=BODY,
+    headers={
+        "Content-Type": "application/json",
+        "X-DS-Signature": sig,
+        "X-DS-Timestamp": ts,
+        "X-DS-Client-ID": CLIENT_ID,
+        "X-DS-Nonce": nonce,
+    },
+)
+print(resp.status_code, resp.text)
 ```
 
 ---
 
-## 5. Running Tests
+## 7. API Endpoints
 
-All external HTTP calls to DocuSign are mocked with `respx`, MinIO SDK calls are mocked, and tests run against an isolated SQLite database:
+| Router | Method & Path | Auth Role | Description |
+|---|---|---|---|
+| Public | `GET /api/health` | None | Checks DB + MinIO reachability (`503` if either down) |
+| Public | `GET /api/stats` | None | Job counts by status + DLQ count |
+| Credentials | `POST /api/validate-credentials` | Coordinator | Token grant + `/oauth/userinfo` check (creates no job) |
+| Scan | `POST /api/scan/start` | Coordinator | Creates job & starts background extraction (`202`) |
+| Scan | `GET /api/scan/list` | Coord / Eng | Paginated scan list (`organization_id`, `page`, `page_size`) |
+| Scan | `GET /api/scan/statistics` | Coord / Eng | Aggregate job counts by status |
+| Scan | `GET /api/scan/{scan_id}/status` | Coord / Eng | Current status, counts, timestamps, latest checkpoint |
+| Scan | `POST /api/scan/{scan_id}/cancel` | Coordinator | Requests clean cancellation |
+| Scan | `POST /api/scan/{scan_id}/resume` | Coordinator | Resumes `FAILED`/`CANCELLED`/`CRASHED` job (`202`) |
+| Scan | `DELETE /api/scan/{scan_id}/remove` | Coordinator | Deletes non-active job & local files (`409` if active) |
+| Normalization | `GET /api/normalization/supported-objects` | Coord / Eng | Static catalog of DocuSign objects & output tables |
+| Normalization | `POST /api/normalization/{scan_id}/normalize` | Coordinator | Normalizes raw files, writes Parquet/JSON, uploads to MinIO |
+| Normalization | `GET /api/normalization/{scan_id}/tables` | Coord / Eng | Lists normalized output tables for a scan |
+| Maintenance | `POST /api/maintenance/cleanup` | Coordinator | Deletes terminal jobs & files older than `days_old` |
+| Maintenance | `POST /api/maintenance/detect-crashed` | Coordinator | Flags stale-heartbeat in-progress jobs as `CRASHED` |
+| Audit | `GET /api/audit/logs` | Coord / Eng | Filtered & paginated audit trail |
+| Audit | `GET /api/audit/stats` | Coord / Eng | Rolling-window audit aggregates (`window_minutes`) |
 
-```bash
-python -m pytest -v
+---
+
+## 8. Job Lifecycle, Resilience & Storage Layout
+
+### State Machine & Startup Recovery
+```text
+PENDING -> FETCHING_ENVELOPES -> FETCHING_DETAILS -> NORMALIZING -> UPLOADING_TO_MINIO -> COMPLETED
+Side states: FAILED, CANCELLED, CRASHED
+```
+- Invalid transitions (e.g., `COMPLETED -> FETCHING_ENVELOPES`) are rejected with `InvalidStateTransitionError`.
+- A background heartbeat task runs every `HEARTBEAT_INTERVAL_SECONDS` (default `30s`) for the full duration of a scan so jobs sleeping on HTTP `429` are not marked crashed, and stops cleanly when the scan exits.
+- On startup, `ExtractionService.recover_on_startup()` marks abandoned in-progress jobs as **`CRASHED`** by default (`AUTO_RESUME_CRASHED_ON_STARTUP=false`), or auto-resumes them if `AUTO_RESUME_CRASHED_ON_STARTUP=true`.
+
+### Rate Limiting, Retries & DLQ
+- **HTTP 429**: Intercepted first by `handle_rate_limit_response` — sleeps for `Retry-After` (or `DOCUSIGN_DEFAULT_RETRY_AFTER_SECONDS`) and retries without consuming the generic retry budget (up to `DOCUSIGN_MAX_RETRIES_ON_429`).
+- **Transient failures** (timeouts, connection errors, `500/502/503/504`): Retried via `retry_call` with `EXTERNAL_CALL_MAX_RETRIES`, `EXTERNAL_CALL_RETRY_DELAYS`, and `EXTERNAL_CALL_JITTER`.
+- **Dead-Letter Queue**: Exhausted DocuSign or MinIO calls persist a scrubbed, size-capped (`DLQ_PAYLOAD_MAX_BYTES`) record into `failed_external_calls`.
+
+### Local Raw Staging & MinIO Parquet Layout
+- Local atomic staging (temp file + `fsync` + `os.replace`):
+  - `data/{scan_id}/envelopes/page_0001.json`
+  - `data/{scan_id}/details/{envelope_id}.json` (combined recipients + documents)
+  - `data/{scan_id}/templates/page_0001.json`
+  - `data/{scan_id}/normalized/{table_name}.parquet`
+- MinIO canonical upload path:
+  `docusign/{table_name}/glynac_organization_id={org_id}/processing_date={YYYY-MM-DD}/{table_name}.parquet`
+- Explicit `pyarrow` schemas ensure empty and populated tables share consistent types (`UTC` timestamps, `int64` integers, `bool`, `string`, real nulls):
+  - **`envelopes`**: `envelope_id`, `status`, `email_subject`, `created_date_time`, `sent_date_time`, `completed_date_time`, `status_changed_date_time`, `sender_user_id`, `sender_email`, `sender_name`, `custom_fields` (JSON string)
+  - **`recipients`**: `envelope_id`, `recipient_id`, `recipient_type`, `name`, `email`, `role_name`, `routing_order`, `status`, `sent_date_time`, `delivered_date_time`, `signed_date_time`, `declined_date_time`
+  - **`documents`**: `envelope_id`, `document_id`, `name`, `type`, `order`, `pages` (JSON string; metadata only)
+  - **`templates`**: `template_id`, `envelope_id`, `name`, `description`, `shared`, `created`, `last_modified`, `owner_user_id`, `owner_email`, `owner_name`, `page_count`
+- Local scan files are removed **only** after a successful MinIO upload (retained on failure for retries).
+
+---
+
+## 9. Running Tests & Linters
+
+```powershell
+# Full pytest suite with coverage
+python -m pytest --cov=app --cov-report=term-missing -v
+
+# Linter & type check
+python -m ruff check app tests scripts
+python -m mypy app
 ```
 
 ---
 
-## 6. HMAC Request Signing & Examples
+## 10. Troubleshooting
 
-Every endpoint under `/api` **except** `/api/health` and `/api/stats` requires:
-- `X-DS-Signature`: lowercase hex HMAC-SHA256 over `METHOD\nPATH\nTIMESTAMP\nNONCE\nSHA256(BODY)`
-- `X-DS-Timestamp`: Unix epoch seconds (must be within `HMAC_SIGNATURE_MAX_AGE` seconds)
-- `X-DS-Client-ID`: caller identifier (e.g., `coordinator-1`)
-- `X-DS-Nonce`: unique per-request nonce (replays within the freshness window return `401`)
-
-### Python Example (using `scripts/sign_request.py`)
-
-```bash
-python scripts/sign_request.py \
-  --method POST \
-  --path /api/scan/start \
-  --client-id coordinator-1 \
-  --secret "$HMAC_SECRET_KEY_CORE" \
-  --body '{"organization_id":"org_123","date_range_from":"2026-01-01T00:00:00Z"}'
-```
-
-### Signed `curl` Example
-
-```bash
-BODY='{"organization_id":"org_123","date_range_from":"2026-01-01T00:00:00Z"}'
-TS=$(date +%s)
-NONCE=$(python3 -c "import uuid; print(uuid.uuid4().hex)")
-BODY_HASH=$(printf '%s' "$BODY" | sha256sum | awk '{print $1}')
-CANONICAL=$(printf 'POST\n/api/scan/start\n%s\n%s\n%s' "$TS" "$NONCE" "$BODY_HASH")
-SIG=$(printf '%s' "$CANONICAL" | openssl dgst -sha256 -hmac "$HMAC_SECRET_KEY_CORE" | awk '{print $2}')
-
-curl -X POST "http://localhost:8000/api/scan/start" \
-  -H "Content-Type: application/json" \
-  -H "X-DS-Signature: $SIG" \
-  -H "X-DS-Timestamp: $TS" \
-  -H "X-DS-Client-ID: coordinator-1" \
-  -H "X-DS-Nonce: $NONCE" \
-  -d "$BODY"
-```
-
----
-
-## 7. API Endpoints Summary
-
-- **Public**:
-  - `GET /api/health` — DB & MinIO readiness probe
-  - `GET /api/stats` — job counts by status & DLQ count
-- **Credentials**:
-  - `POST /api/validate-credentials` — JWT token grant + `/oauth/userinfo` check without creating a job
-- **Scan (`/api/scan`)**:
-  - `POST /api/scan/start` — starts background extraction, returns `202`
-  - `GET /api/scan/{scan_id}/status` — job status & latest checkpoint
-  - `POST /api/scan/{scan_id}/cancel` — cancels active scan
-  - `POST /api/scan/{scan_id}/resume` — resumes `FAILED` / `CANCELLED` / `CRASHED` scan from checkpoint (`202`)
-  - `GET /api/scan/list` — paginated scan listing (`organization_id`, `page`, `page_size`)
-  - `GET /api/scan/statistics` — aggregate counts by status
-  - `DELETE /api/scan/{scan_id}/remove` — deletes non-active job & local files (`409` while active)
-- **Normalization (`/api/normalization`)**:
-  - `POST /api/normalization/{scan_id}/normalize` — normalizes raw files, saves `parquet`/`json`, uploads to MinIO
-  - `GET /api/normalization/{scan_id}/tables` — lists normalized tables for a scan
-  - `GET /api/normalization/supported-objects` — static catalog of supported DocuSign tables
-- **Maintenance (`/api/maintenance`)**:
-  - `POST /api/maintenance/cleanup` — deletes jobs & files older than `days_old`
-  - `POST /api/maintenance/detect-crashed` — marks stale-heartbeat active jobs as `CRASHED`
-- **Audit (`/api/audit`)**:
-  - `GET /api/audit/logs` — filtered, paginated audit log query
-  - `GET /api/audit/stats` — rolling-window audit aggregates
-
----
-
-## 8. Design Choices & Ambiguity Resolutions
-
-1. **Normalization endpoint path**: `DESIGN.md` §6 lists `/normalize/{id}` as an example while §10.3 specifies `/api/normalization/{scan_id}/normalize`. Implemented the §10.3 router paths (`/api/normalization/{scan_id}/normalize`, `/tables`, `/supported-objects`).
-2. **Template foreign key & nested field conventions**: Every normalizer includes `envelope_id`. `TemplateNormalizer` emits an `envelope_id` column (populated if present on a template record, otherwise `None`). `EnvelopeNormalizer` flattens `customFields` into a JSON string in the `custom_fields` column (rather than a separate table), and `DocumentNormalizer` stores `pages` metadata as a JSON string without downloading binary document contents.
-3. **Per-scan credentials & resume**: `JobService.create_job` strips credentials from `request_config` and only stores `encrypted_credentials` (Fernet-encrypted) when per-scan credentials are passed, so `resume_scan` can resume without storing plaintext secrets.
-4. **Startup crash recovery**: On startup, `ExtractionService.recover_on_startup()` marks abandoned in-progress jobs as `CRASHED` by default (`AUTO_RESUME_CRASHED_ON_STARTUP=false`), or automatically resumes them if `AUTO_RESUME_CRASHED_ON_STARTUP=true`.
-5. **Local cleanup + table listing**: After a successful `normalize_scan(..., upload_to_minio=True)`, local raw and staging directories are deleted, while table metadata (`_tables`) is preserved on `Job.entity_record_counts` so `GET /api/normalization/{scan_id}/tables` continues to report table counts and MinIO object keys.
-6. **Async SQLAlchemy & MinIO offloading**: Uses `asyncpg` (or `aiosqlite` in tests) for non-blocking database I/O and `asyncio.to_thread` for synchronous MinIO SDK calls, Parquet serialization, and local disk I/O.
+- **`consent_required` from DocuSign OAuth**: Open the one-time consent URL from Section 3 in your browser logged in as `DOCUSIGN_USER_ID` and click **Allow Access**.
+- **`401` from HMAC (`invalid_signature`, `unknown_client`, `expired_timestamp`, `replay`)**:
+  - Verify `X-DS-Client-ID` is listed in `HMAC_CLIENT_CONFIG`.
+  - Verify system clock skew is within `HMAC_SIGNATURE_MAX_AGE` seconds (Unix epoch timestamp).
+  - Verify whether `HMAC_INCLUDE_QUERY_STRING` matches how the caller constructs `PATH`.
+  - Ensure a fresh `X-DS-Nonce` is generated per request.
+- **Database hostname errors (`postgres` vs `localhost`)**: Inside Docker Compose use `@postgres:5432`; when running locally on the host use `@localhost:5432` in `DATABASE_URL`.
+- **PowerShell JSON quoting**: PowerShell strips unescaped double quotes when passing JSON strings to Python CLI args. Use `--body-file payload.json` with `scripts/sign_request.py` to avoid quoting issues completely.

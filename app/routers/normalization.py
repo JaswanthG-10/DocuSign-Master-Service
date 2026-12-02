@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 
 from app.dependencies import get_audit_service, get_normalization_service
+from app.models.job import InvalidStateTransitionError
 from app.schemas.normalization import (
     NormalizedTableInfo,
     NormalizeRequest,
@@ -57,8 +58,29 @@ async def normalize_scan(
         )
     except ScanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except InvalidStateTransitionError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        audit_service.write_audit(
+            event_category="normalization",
+            event_type="scan_normalized",
+            actor_client_id=caller.client_id,
+            actor_role=caller.role,
+            resource_type="job",
+            resource_id=scan_id,
+            http_method="POST",
+            endpoint=f"/api/normalization/{scan_id}/normalize",
+            status_code=500,
+            outcome="FAILURE",
+            severity="ERROR",
+            error_detail=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Normalization failed: {exc}",
+        ) from exc
 
     audit_service.write_audit(
         event_category="normalization",

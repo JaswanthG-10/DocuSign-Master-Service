@@ -18,16 +18,20 @@ logger = logging.getLogger(__name__)
 
 
 def _import_minio_class() -> type[Any]:
-    """Import minio.Minio, handling Windows App Control blocks on unused pycryptodome DLLs."""
+    """Import minio.Minio, with a Windows-only fallback for pycryptodome DLL blocks."""
     try:
         from minio import Minio
 
         return Minio
     except OSError as exc:
-        if "Crypto" not in str(exc) and "_cpuid_c" not in str(exc):
+        if sys.platform != "win32" or ("Crypto" not in str(exc) and "_cpuid_c" not in str(exc)):
             raise
         # minio.__init__ eagerly imports MinioAdmin -> minio.crypto -> pycryptodome,
         # which is unused by S3 Minio client operations.
+        logger.warning(
+            "Windows native DLL policy blocked pycryptodome while importing minio; "
+            "activating win32-only minio.crypto fallback stub (S3 uploads unaffected)."
+        )
         stub_crypto = types.ModuleType("minio.crypto")
         stub_crypto.decrypt = lambda *a, **kw: b""  # type: ignore[attr-defined]
         stub_crypto.encrypt = lambda *a, **kw: b""  # type: ignore[attr-defined]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 
 def _parse_dt(value: datetime | str | None) -> datetime | None:
@@ -16,7 +16,7 @@ def _parse_dt(value: datetime | str | None) -> datetime | None:
     else:
         dt = value
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -69,8 +69,8 @@ def test_envelope_normalizer_realistic_payload_and_missing_fields() -> None:
     # No PII masking
     assert r0["email_subject"] == "Sign NDA - John Doe (SSN 123-45-6789)"
     # Offset -05:00 converted to UTC 15:00
-    assert r0["created_date_time"] == datetime(2026, 1, 1, 15, 0, 0, tzinfo=timezone.utc)
-    assert r0["sent_date_time"] == datetime(2026, 1, 1, 15, 5, 0, tzinfo=timezone.utc)
+    assert r0["created_date_time"] == datetime(2026, 1, 1, 15, 0, 0, tzinfo=UTC)
+    assert r0["sent_date_time"] == datetime(2026, 1, 1, 15, 5, 0, tzinfo=UTC)
     assert r0["completed_date_time"] is None
     assert r0["status_changed_date_time"] is None
     assert r0["sender_user_id"] == "u-99"
@@ -144,9 +144,20 @@ def test_recipient_normalizer_all_recipient_types_and_no_dedup() -> None:
     ]
     assert rows[0]["routing_order"] == 1
     assert isinstance(rows[0]["routing_order"], int)
-    assert rows[0]["signed_date_time"] == datetime(2026, 1, 2, 0, 5, 0, tzinfo=timezone.utc)
+    assert rows[0]["signed_date_time"] == datetime(2026, 1, 2, 0, 5, 0, tzinfo=UTC)
     assert rows[2]["routing_order"] is None
     assert rows[2]["signed_date_time"] is None
+
+    # Also support direct raw /recipients response (without "recipients" wrapper) and single dict
+    direct_res = norm.normalize(
+        [
+            {"envelopeId": "env-201", "signers": [{"recipientId": "10", "name": "Direct"}]},
+            {"envelope_id": "env-202", "recipientId": "11", "name": "Single"},
+        ]
+    )["recipients"]
+    assert len(direct_res) == 2
+    assert direct_res[0]["envelope_id"] == "env-201"
+    assert direct_res[1]["envelope_id"] == "env-202"
 
 
 def test_document_and_template_normalizers() -> None:
@@ -201,7 +212,7 @@ def test_document_and_template_normalizers() -> None:
     assert t0["shared"] is True
     assert t0["page_count"] == 4
     assert t0["owner_name"] == "Alice"
-    assert t0["created"] == datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    assert t0["created"] == datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
 
 def test_empty_input_produces_valid_parquet_with_explicit_schema() -> None:
@@ -234,7 +245,7 @@ def test_parquet_round_trip_preserves_utc_timestamps_ints_and_nulls() -> None:
     assert pa.types.is_timestamp(table.schema.field("created_date_time").type)
     assert table.schema.field("created_date_time").type.tz == "UTC"
     py_row = table.to_pylist()[0]
-    assert py_row["created_date_time"] == datetime(2026, 2, 1, 10, 30, 0, tzinfo=timezone.utc)
+    assert py_row["created_date_time"] == datetime(2026, 2, 1, 10, 30, 0, tzinfo=UTC)
     assert py_row["completed_date_time"] is None
     assert py_row["custom_fields"] is None
 
@@ -304,7 +315,7 @@ async def test_normalization_upload_cleanup_and_safe_rerun(
     await job_svc.create_job(
         scan_id=scan_id,
         organization_id="org-xyz",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         session=db_session,
     )
     _seed_raw_scan_files(Path(test_settings.DATA_DIR), scan_id)
@@ -344,7 +355,7 @@ async def test_normalization_upload_cleanup_and_safe_rerun(
         save_to_disk=True,
         upload_to_minio=True,
     )
-    today_str = datetime.now(timezone.utc).date().isoformat()
+    today_str = datetime.now(UTC).date().isoformat()
     expected_keys = [
         f"docusign/{t}/glynac_organization_id=org-xyz/processing_date={today_str}/{t}.parquet"
         for t in ("envelopes", "recipients", "documents", "templates")
@@ -377,7 +388,7 @@ async def test_minio_transient_retry_and_permanent_failure_dlq_keeps_local_data(
     await job_svc.create_job(
         scan_id=scan_retry,
         organization_id="org-r",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         session=db_session,
     )
     _seed_raw_scan_files(Path(test_settings.DATA_DIR), scan_retry)
@@ -406,7 +417,7 @@ async def test_minio_transient_retry_and_permanent_failure_dlq_keeps_local_data(
     await job_svc.create_job(
         scan_id=scan_fail,
         organization_id="org-f",
-        date_range_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        date_range_from=datetime(2026, 1, 1, tzinfo=UTC),
         session=db_session,
     )
     _seed_raw_scan_files(Path(test_settings.DATA_DIR), scan_fail)
@@ -440,3 +451,40 @@ async def test_minio_transient_retry_and_permanent_failure_dlq_keeps_local_data(
     assert len(dlq_rows) == 1
     assert dlq_rows[0].target_service == "minio"
     assert dlq_rows[0].attempts == test_settings.EXTERNAL_CALL_MAX_RETRIES + 1
+
+
+def test_minio_crypto_fallback_restricted_to_win32_and_logs_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """minio.crypto fallback must never activate on Linux and must warn on win32."""
+    import builtins
+    import logging
+    import sys
+
+    from app.clients.minio_client import _import_minio_class
+
+    caplog.set_level(logging.WARNING)
+    real_import = builtins.__import__
+    attempts = {"count": 0}
+
+    def _simulated_crypto_block(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "minio":
+            attempts["count"] += 1
+            if "minio.crypto" not in sys.modules:
+                raise OSError("Cannot load native module 'Crypto.Util._cpuid_c'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    # 1. On Linux, OSError must propagate (stub must NOT activate)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delitem(sys.modules, "minio.crypto", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _simulated_crypto_block)
+    with pytest.raises(OSError, match="_cpuid_c"):
+        _import_minio_class()
+    assert "minio.crypto" not in sys.modules
+
+    # 2. On win32, fallback activates with a clear warning
+    monkeypatch.setattr(sys, "platform", "win32")
+    cls = _import_minio_class()
+    assert cls.__name__ == "Minio"
+    assert "win32-only minio.crypto fallback stub" in caplog.text
+    monkeypatch.delitem(sys.modules, "minio.crypto", raising=False)

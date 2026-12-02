@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Response, status
@@ -54,7 +54,7 @@ async def health(
     return {
         "status": "healthy" if healthy else "unhealthy",
         "environment": settings.APP_ENV,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "checks": checks,
     }
 
@@ -72,5 +72,5 @@ async def service_stats(
     return {
         "jobs": job_stats,
         "dlq_failed_calls": dlq_count,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
     }

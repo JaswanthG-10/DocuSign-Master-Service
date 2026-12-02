@@ -8,11 +8,17 @@ Never prints access tokens, private keys, or secrets.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from app.clients.docusign_api import DocuSignAPIClient
-from app.clients.docusign_auth import DocuSignAuthClient
-from app.config import get_settings
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from app.clients.docusign_api import DocuSignAPIClient  # noqa: E402
+from app.clients.docusign_auth import DocuSignAuthClient  # noqa: E402
+from app.config import get_settings  # noqa: E402
 
 
 async def main() -> None:
@@ -20,7 +26,7 @@ async def main() -> None:
     auth_client = DocuSignAuthClient(settings=settings)
     api_client = DocuSignAPIClient(settings=settings, auth_client=auth_client)
 
-    from_date = datetime.now(timezone.utc) - timedelta(days=30)
+    from_date = datetime.now(UTC) - timedelta(days=30)
     records, next_position = await api_client.list_envelopes(
         from_date=from_date,
         start_position=0,

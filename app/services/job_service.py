@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,6 @@ from app.db import get_session_factory
 from app.models.job import (
     ACTIVE_JOB_STATUSES,
     IN_PROGRESS_JOB_STATUSES,
-    InvalidStateTransitionError,
     Job,
     JobCheckpoint,
     JobStatus,
@@ -46,7 +45,7 @@ _SECRET_CONFIG_KEYS = frozenset(
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _sanitize_request_config(config: Any) -> Any:
@@ -125,31 +124,36 @@ class JobService:
         if session is not None:
             session.add(job)
             await session.commit()
-            await session.refresh(job)
-            return job
+            loaded = await self._load_job(session, scan_id)
+            assert loaded is not None
+            return loaded
 
         factory = get_session_factory()
         async with factory() as own_session:
             own_session.add(job)
             await own_session.commit()
-            await own_session.refresh(job)
-            return job
+            loaded = await self._load_job(own_session, scan_id)
+            assert loaded is not None
+            return loaded
 
-    async def get_job(
-        self, scan_id: str, session: AsyncSession | None = None
-    ) -> Job | None:
-        """Fetch a Job by scan_id, including its checkpoints."""
+    async def _load_job(self, session: AsyncSession, scan_id: str) -> Job | None:
         stmt = (
             select(Job)
             .options(selectinload(Job.checkpoints))
             .where(Job.id == scan_id)
         )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    async def get_job(
+        self, scan_id: str, session: AsyncSession | None = None
+    ) -> Job | None:
+        """Fetch a Job by scan_id, including its checkpoints."""
         if session is not None:
-            return (await session.execute(stmt)).scalar_one_or_none()
+            return await self._load_job(session, scan_id)
 
         factory = get_session_factory()
         async with factory() as own_session:
-            return (await own_session.execute(stmt)).scalar_one_or_none()
+            return await self._load_job(own_session, scan_id)
 
     async def update_job_status(
         self,
@@ -162,7 +166,7 @@ class JobService:
         status_val = status.value if isinstance(status, JobStatus) else status
 
         async def _apply(s: AsyncSession) -> Job | None:
-            job = await s.get(Job, scan_id)
+            job = await self._load_job(s, scan_id)
             if job is None:
                 return None
             if job.status != status_val:
@@ -177,8 +181,7 @@ class JobService:
             elif status_val in ACTIVE_JOB_STATUSES:
                 job.error_message = None
             await s.commit()
-            await s.refresh(job)
-            return job
+            return await self._load_job(s, scan_id)
 
         if session is not None:
             return await _apply(session)
@@ -189,10 +192,10 @@ class JobService:
     async def update_heartbeat(
         self, scan_id: str, session: AsyncSession | None = None
     ) -> None:
-        """Update last_heartbeat timestamp for an active job."""
+        """Update last_heartbeat timestamp only while the job is in an active state."""
         async def _apply(s: AsyncSession) -> None:
             job = await s.get(Job, scan_id)
-            if job is not None:
+            if job is not None and job.status in ACTIVE_JOB_STATUSES:
                 job.last_heartbeat = _utcnow()
                 await s.commit()
 
@@ -319,7 +322,7 @@ class JobService:
     ) -> Job | None:
         """Mark a job COMPLETED and store final statistics."""
         async def _apply(s: AsyncSession) -> Job | None:
-            job = await s.get(Job, scan_id)
+            job = await self._load_job(s, scan_id)
             if job is None:
                 return None
             validate_job_transition(job.status, JobStatus.COMPLETED.value)
@@ -333,8 +336,7 @@ class JobService:
                 merged.update(stats)
                 job.entity_record_counts = merged
             await s.commit()
-            await s.refresh(job)
-            return job
+            return await self._load_job(s, scan_id)
 
         if session is not None:
             return await _apply(session)
@@ -350,7 +352,7 @@ class JobService:
     ) -> Job | None:
         """Mark a job FAILED with an error message."""
         async def _apply(s: AsyncSession) -> Job | None:
-            job = await s.get(Job, scan_id)
+            job = await self._load_job(s, scan_id)
             if job is None:
                 return None
             if job.status == JobStatus.FAILED.value:
@@ -362,8 +364,7 @@ class JobService:
             job.completed_at = now
             job.last_heartbeat = now
             await s.commit()
-            await s.refresh(job)
-            return job
+            return await self._load_job(s, scan_id)
 
         if session is not None:
             return await _apply(session)
@@ -376,7 +377,7 @@ class JobService:
     ) -> Job | None:
         """Mark a job CANCELLED."""
         async def _apply(s: AsyncSession) -> Job | None:
-            job = await s.get(Job, scan_id)
+            job = await self._load_job(s, scan_id)
             if job is None:
                 return None
             if job.status != JobStatus.CANCELLED.value:
@@ -386,8 +387,7 @@ class JobService:
             job.completed_at = now
             job.last_heartbeat = now
             await s.commit()
-            await s.refresh(job)
-            return job
+            return await self._load_job(s, scan_id)
 
         if session is not None:
             return await _apply(session)

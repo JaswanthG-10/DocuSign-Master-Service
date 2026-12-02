@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
@@ -33,7 +33,11 @@ class AuthenticatedClient:
 
 
 class NonceStore:
-    """In-memory TTL store to reject replayed nonces within the signature freshness window."""
+    """In-memory TTL store to reject replayed nonces within the signature freshness window.
+
+    Note: In-memory storage assumes a single worker/task deployment; multi-instance
+    deployments require a shared store (e.g., PostgreSQL or Redis).
+    """
 
     def __init__(self) -> None:
         self._seen: dict[tuple[str, str], float] = {}
@@ -84,7 +88,10 @@ def build_canonical_string(
     nonce: str,
     body: bytes,
 ) -> str:
-    """Construct canonical string: METHOD\\nPATH\\nTIMESTAMP\\nNONCE\\nSHA256(BODY)."""
+    """Construct canonical string: METHOD\\nPATH\\nTIMESTAMP\\nNONCE\\nSHA256(BODY).
+
+    PATH is the URL path excluding query string (matching Starlette's request.url.path).
+    """
     body_hash = hashlib.sha256(body).hexdigest()
     return f"{method.upper()}\n{path}\n{timestamp}\n{nonce}\n{body_hash}"
 
@@ -114,13 +121,15 @@ def sign_hmac_headers(
     body: bytes = b"",
     timestamp: str | None = None,
     nonce: str | None = None,
+    include_query_string: bool = False,
 ) -> dict[str, str]:
     """Helper for callers/tests to generate valid X-DS-* HMAC headers."""
     import uuid
 
+    canonical_path = path if include_query_string else path.split("?", 1)[0]
     ts = timestamp if timestamp is not None else str(int(time.time()))
     nc = nonce if nonce is not None else uuid.uuid4().hex
-    sig = compute_hmac_signature(secret, method, path, ts, nc, body)
+    sig = compute_hmac_signature(secret, method, canonical_path, ts, nc, body)
     return {
         HEADER_SIGNATURE: sig,
         HEADER_TIMESTAMP: ts,
@@ -139,39 +148,35 @@ def _parse_timestamp(raw_ts: str) -> float | None:
         iso = stripped[:-1] + "+00:00" if stripped.endswith("Z") else stripped
         dt = datetime.fromisoformat(iso)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.timestamp()
     except ValueError:
         return None
 
 
-def _resolve_candidate_secrets(
+def _resolve_client_role_and_secret(
     client_id: str, settings: Settings
-) -> list[tuple[str, str]]:
-    """Return list of (role, secret) pairs authorized to verify this client_id."""
+) -> tuple[str, str] | None:
+    """Resolve (role, secret) for client_id via HMAC_CLIENT_CONFIG. Returns None if unknown."""
     config_entry: Any = settings.HMAC_CLIENT_CONFIG.get(client_id)
+    if config_entry is None:
+        return None
+
     if isinstance(config_entry, dict):
         role = str(config_entry.get("role", ROLE_COORDINATOR)).lower()
         explicit_secret = config_entry.get("secret")
         if explicit_secret:
-            return [(role, str(explicit_secret))]
-        if role == ROLE_ENGINEER and settings.HMAC_SECRET_KEY_ENGINEER:
-            return [(ROLE_ENGINEER, settings.HMAC_SECRET_KEY_ENGINEER)]
-        if role == ROLE_COORDINATOR and settings.HMAC_SECRET_KEY_CORE:
-            return [(ROLE_COORDINATOR, settings.HMAC_SECRET_KEY_CORE)]
+            return role, str(explicit_secret)
     elif isinstance(config_entry, str):
         role = config_entry.lower()
-        if role == ROLE_ENGINEER and settings.HMAC_SECRET_KEY_ENGINEER:
-            return [(ROLE_ENGINEER, settings.HMAC_SECRET_KEY_ENGINEER)]
-        if settings.HMAC_SECRET_KEY_CORE:
-            return [(ROLE_COORDINATOR, settings.HMAC_SECRET_KEY_CORE)]
+    else:
+        return None
 
-    candidates: list[tuple[str, str]] = []
-    if settings.HMAC_SECRET_KEY_CORE:
-        candidates.append((ROLE_COORDINATOR, settings.HMAC_SECRET_KEY_CORE))
-    if settings.HMAC_SECRET_KEY_ENGINEER:
-        candidates.append((ROLE_ENGINEER, settings.HMAC_SECRET_KEY_ENGINEER))
-    return candidates
+    if role == ROLE_ENGINEER and settings.HMAC_SECRET_KEY_ENGINEER:
+        return ROLE_ENGINEER, settings.HMAC_SECRET_KEY_ENGINEER
+    if role == ROLE_COORDINATOR and settings.HMAC_SECRET_KEY_CORE:
+        return ROLE_COORDINATOR, settings.HMAC_SECRET_KEY_CORE
+    return None
 
 
 async def hmac_auth_required(
@@ -183,7 +188,10 @@ async def hmac_auth_required(
     audit = _get_audit_service(request)
 
     method = request.method.upper()
-    path = request.url.path
+    if settings.HMAC_INCLUDE_QUERY_STRING and request.url.query:
+        path = f"{request.url.path}?{request.url.query}"
+    else:
+        path = request.url.path
     client_ip = request.client.host if request.client else None
 
     def _log_auth(
@@ -237,38 +245,50 @@ async def hmac_auth_required(
     ts = _parse_timestamp(timestamp_raw)
     if ts is None:
         detail = "Invalid X-DS-Timestamp header."
-        _log_auth("expired", 401, client_id=client_id, severity="WARNING", error_detail=detail)
+        _log_auth("expired_timestamp", 401, client_id=client_id, severity="WARNING", error_detail=detail)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
-    if abs(time.time() - ts) > settings.HMAC_SIGNATURE_MAX_AGE:
-        detail = "HMAC request timestamp expired or outside allowed window."
-        _log_auth("expired", 401, client_id=client_id, severity="WARNING", error_detail=detail)
+    delta = time.time() - ts
+    if abs(delta) > settings.HMAC_SIGNATURE_MAX_AGE:
+        detail = (
+            "HMAC request timestamp is too far in the future."
+            if delta < 0
+            else "HMAC request timestamp expired."
+        )
+        _log_auth("expired_timestamp", 401, client_id=client_id, severity="WARNING", error_detail=detail)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
+    resolved = _resolve_client_role_and_secret(client_id, settings)
+    if resolved is None:
+        detail = f"Unknown HMAC client ID: {client_id}"
+        _log_auth("unknown_client", 401, client_id=client_id, severity="WARNING", error_detail=detail)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+    role, secret = resolved
     body = await request.body()
-    candidates = _resolve_candidate_secrets(client_id, settings)
-    matched_role: str | None = None
 
     provided_sig = signature.strip().lower()
     if provided_sig.startswith("sha256="):
         provided_sig = provided_sig.removeprefix("sha256=")
 
-    for role, secret in candidates:
-        expected_sig = compute_hmac_signature(
-            secret=secret,
-            method=method,
-            path=path,
-            timestamp=timestamp_raw,
-            nonce=nonce,
-            body=body,
-        )
-        if hmac.compare_digest(provided_sig, expected_sig):
-            matched_role = role
-            break
-
-    if matched_role is None:
+    expected_sig = compute_hmac_signature(
+        secret=secret,
+        method=method,
+        path=path,
+        timestamp=timestamp_raw,
+        nonce=nonce,
+        body=body,
+    )
+    if not hmac.compare_digest(provided_sig, expected_sig):
         detail = "Invalid HMAC signature."
-        _log_auth("invalid_signature", 401, client_id=client_id, severity="WARNING", error_detail=detail)
+        _log_auth(
+            "invalid_signature",
+            401,
+            client_id=client_id,
+            role=role,
+            severity="WARNING",
+            error_detail=detail,
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
     is_fresh_nonce = await nonce_store.check_and_record(
@@ -282,23 +302,23 @@ async def hmac_auth_required(
             "replay",
             401,
             client_id=client_id,
-            role=matched_role,
+            role=role,
             severity="WARNING",
             error_detail=detail,
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
-    if matched_role == ROLE_ENGINEER and method != "GET":
+    if role == ROLE_ENGINEER and method != "GET":
         detail = "Engineer read-only key is restricted to GET requests."
         _log_auth(
-            "unauthorized",
+            "unauthorized_role",
             403,
             client_id=client_id,
-            role=matched_role,
+            role=role,
             severity="WARNING",
             error_detail=detail,
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
-    _log_auth("success", 200, client_id=client_id, role=matched_role, severity="INFO")
-    return AuthenticatedClient(client_id=client_id, role=matched_role)
+    _log_auth("success", 200, client_id=client_id, role=role, severity="INFO")
+    return AuthenticatedClient(client_id=client_id, role=role)

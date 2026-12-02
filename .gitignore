@@ -30,11 +30,14 @@ env/
 .env
 .env.local
 .env.*.local
+keys/
 *.pem
 *.key
 
-# Testing & coverage
+# Testing & coverage & caches
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .coverage
 htmlcov/
 .tox/

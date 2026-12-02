@@ -1,4 +1,4 @@
-.PHONY: install migrate test run up down logs
+.PHONY: install migrate test lint smoke up down logs
 
 install:
 	python -m pip install -r requirements.txt
@@ -7,10 +7,14 @@ migrate:
 	alembic upgrade head
 
 test:
-	python -m pytest -v
+	python -m pytest --cov=app --cov-report=term-missing -v
 
-run:
-	uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+lint:
+	python -m ruff check app tests scripts
+	python -m mypy app
+
+smoke:
+	python scripts/smoke_phase2.py
 
 up:
 	docker compose up --build -d

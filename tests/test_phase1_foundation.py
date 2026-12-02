@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -12,10 +12,10 @@ import httpx
 import jwt
 import pytest
 import respx
-from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect
 
+from alembic import command
 from app.clients.docusign_auth import DocuSignAuthClient, DocuSignAuthError
 from app.config import Settings
 from app.schemas.credentials import DocuSignCredentials
@@ -80,7 +80,7 @@ def test_settings_fail_fast_in_production_and_staging() -> None:
 def test_utils_helpers() -> None:
     """Verify deep_serialize, calculate_duration, build_pagination_info, and Encrypter."""
     uid = uuid.uuid4()
-    dt = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    dt = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     serialized = deep_serialize(
         {
             "amount": Decimal("12.34"),
@@ -115,6 +115,44 @@ def test_utils_helpers() -> None:
     cipher = enc.encrypt("super-secret-private-key")
     assert cipher != "super-secret-private-key"
     assert enc.decrypt(cipher) == "super-secret-private-key"
+
+
+def test_logging_redaction_and_json_formatter() -> None:
+    """Verify SecretRedactingFilter and JsonLogFormatter redact keys and tokens."""
+    import json
+    import logging
+
+    from app.logging_config import (
+        JsonLogFormatter,
+        SecretRedactingFilter,
+        configure_logging,
+        redact_secrets,
+    )
+
+    raw = (
+        "Bearer eyJhbGciOiJSUzI1NiJ9 "
+        'private_key="abc" '
+        "-----BEGIN RSA PRIVATE KEY-----\nSECRET\n-----END RSA PRIVATE KEY-----"
+    )
+    redacted = redact_secrets(raw)
+    assert "eyJhbGciOiJSUzI1NiJ9" not in redacted
+    assert "SECRET" not in redacted
+    assert "[REDACTED_TOKEN]" in redacted
+    assert "[REDACTED_PRIVATE_KEY]" in redacted
+
+    flt = SecretRedactingFilter()
+    rec = logging.LogRecord("test", logging.INFO, "x.py", 1, "token=%s", ("Bearer xyz123",), None)
+    assert flt.filter(rec) is True
+    assert "xyz123" not in str(rec.args)
+
+    fmt = JsonLogFormatter()
+    formatted = json.loads(fmt.format(rec))
+    assert formatted["level"] == "INFO"
+    assert "xyz123" not in formatted["message"]
+
+    configure_logging("INFO")
+    # Re-reset root level back to WARNING for clean test logs
+    logging.getLogger().setLevel(logging.WARNING)
 
 
 def test_alembic_migrations_create_all_tables(tmp_path: Path) -> None:
