@@ -50,10 +50,10 @@ A separate **Coordinator** system triggers and monitors runs via HMAC-SHA256 sig
 3. Copy your **User ID** (API Username GUID) -> set `DOCUSIGN_USER_ID` in `.env`.
 4. Click **Add App and Integration Key** and copy the **Integration Key** (Client ID GUID) -> set `DOCUSIGN_INTEGRATION_KEY` in `.env`.
 5. Under **Service Integration -> RSA Keypairs**, click **Generate RSA**, save the private key to `./keys/docusign_private.pem`, and set `DOCUSIGN_PRIVATE_KEY_PATH=./keys/docusign_private.pem` (or inline it as `DOCUSIGN_PRIVATE_KEY` with `\n`-escaped newlines).
-6. Under **Additional settings -> Redirect URIs**, add `https://localhost/callback` and save the app.
+6. Under **Additional settings -> Redirect URIs**, add `https://www.docusign.com` and save the app.
 7. Grant **one-time JWT consent** for `signature impersonation` by opening this URL in your browser (replace `<INTEGRATION_KEY>`):
    ```text
-   https://account-d.docusign.com/oauth/auth?response_type=code&scope=signature%20impersonation&client_id=<INTEGRATION_KEY>&redirect_uri=https://localhost/callback
+   https://account-d.docusign.com/oauth/auth?response_type=code&scope=signature%20impersonation&client_id=<INTEGRATION_KEY>&redirect_uri=https%3A%2F%2Fwww.docusign.com
    ```
    Log in and click **Allow Access**.
 8. Set `DOCUSIGN_AUTH_SERVER=account-d.docusign.com` for Sandbox (`account.docusign.com` for Production).
