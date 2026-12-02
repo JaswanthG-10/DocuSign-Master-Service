@@ -39,6 +39,7 @@ def test_settings(tmp_path: Path, rsa_keypair_pem: tuple[str, str]) -> Settings:
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     return Settings(
+        _env_file=None,
         APP_ENV="test",
         DEBUG=False,
         LOG_LEVEL="WARNING",

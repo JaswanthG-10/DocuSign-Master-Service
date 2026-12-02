@@ -1,0 +1,72 @@
+name: docker-smoke
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fresh install (requirements.txt only) and run tests
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install -r requirements.txt
+          /tmp/venv/bin/python -c "import app.main"
+          /tmp/venv/bin/python -m pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create .env with throwaway test values (no real secrets)
+        run: |
+          cp .env.example .env
+          set_var() { sed -i "s|^$1=.*|$1=$2|" .env; }
+          PGPASS=$(openssl rand -hex 16)
+          MKEY=$(openssl rand -hex 8)
+          MSECRET=$(openssl rand -hex 16)
+          set_var POSTGRES_USER ci_user
+          set_var POSTGRES_PASSWORD "$PGPASS"
+          set_var DATABASE_URL "postgresql+asyncpg://ci_user:${PGPASS}@localhost:5432/docusign_master"
+          set_var MINIO_ACCESS_KEY "ci${MKEY}"
+          set_var MINIO_SECRET_KEY "$MSECRET"
+          set_var HMAC_SECRET_KEY_CORE "$(openssl rand -hex 32)"
+          set_var HMAC_SECRET_KEY_ENGINEER "$(openssl rand -hex 32)"
+          set_var ENCRYPTION_KEY "$(python3 -c 'import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+          set_var DOCUSIGN_INTEGRATION_KEY 11111111-2222-3333-4444-555555555555
+          set_var DOCUSIGN_USER_ID 66666666-7777-8888-9999-000000000000
+          set_var APP_ENV development
+
+      - name: Build image (no cache)
+        run: docker compose build --no-cache
+
+      - name: Start stack and wait for healthy
+        run: docker compose up -d --wait --wait-timeout 240
+
+      - name: Show status
+        if: always()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 80
+
+      - name: Health endpoint must be healthy
+        run: |
+          body=$(curl -sf http://localhost:8000/api/health)
+          echo "$body"
+          echo "$body" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['checks']['database']=='ok' and d['checks']['minio']=='ok', d"
+
+      - name: Unsigned request must be rejected
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/api/scan/list)
+          echo "HTTP $code"
+          test "$code" = "401"
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

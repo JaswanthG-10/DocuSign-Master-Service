@@ -30,6 +30,7 @@ def test_settings_fail_fast_in_production_and_staging() -> None:
     """Staging/production must fail fast if DEBUG is True, HMAC is off, or secrets are placeholders."""
     with pytest.raises(ValueError, match="DEBUG must be False"):
         Settings(
+            _env_file=None,
             APP_ENV="production",
             DEBUG=True,
             HMAC_ENABLED=True,
@@ -42,6 +43,7 @@ def test_settings_fail_fast_in_production_and_staging() -> None:
 
     with pytest.raises(ValueError, match="HMAC_ENABLED must be True"):
         Settings(
+            _env_file=None,
             APP_ENV="staging",
             DEBUG=False,
             HMAC_ENABLED=False,
@@ -54,6 +56,7 @@ def test_settings_fail_fast_in_production_and_staging() -> None:
 
     with pytest.raises(ValueError, match="placeholder"):
         Settings(
+            _env_file=None,
             APP_ENV="production",
             DEBUG=False,
             HMAC_ENABLED=True,
@@ -65,6 +68,7 @@ def test_settings_fail_fast_in_production_and_staging() -> None:
         )
 
     valid_prod = Settings(
+        _env_file=None,
         APP_ENV="production",
         DEBUG=False,
         HMAC_ENABLED=True,

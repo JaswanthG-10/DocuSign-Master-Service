@@ -34,7 +34,7 @@ Key components:
 - **Linter (`python -m ruff check .`)**: Passed with 0 errors after fixing import order in `alembic/versions/0001_initial_schema.py`.
 - **Type Checker (`python -m mypy app`)**: Installed `mypy 2.4.1`, but execution on this Windows host was blocked by Windows Application Control policy (`ImportError: DLL load failed while importing internal: An Application Control policy has blocked this file`).
 - **Secrets Scan**: Verified `.env`, `keys/`, `*.pem`, and `*.key` are ignored in `.gitignore` and absent from `git ls-files` and `git log --all -p` (only synthetic unit-test fixture strings appear in test files).
-- **Smoke Scripts & Docker**: `scripts/smoke_phase2.py` and `scripts/smoke_phase4.py` were **not run** against live services because no DocuSign sandbox `.env` credentials exist locally, and Docker CLI/Daemon is not installed in this Windows environment so `docker build` / `docker compose up` were **not run**.
+- **Smoke Scripts & Docker**: `scripts/smoke_phase2.py` and `scripts/smoke_phase4.py` are the **only** smoke scripts in the repository (there is no `smoke_phase3.py`). Neither script was run against live services because no DocuSign sandbox `.env` credentials exist locally, and Docker CLI/Daemon is not installed in this Windows environment so `docker build` / `docker compose up` were **not run**. The live DocuSign sandbox run, a real Docker run, and a real PostgreSQL run remain **unverified** until the user executes them or the GitHub Actions `docker-smoke` CI run is green.
 
 ## 3. What Works
 

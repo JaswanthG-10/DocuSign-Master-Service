@@ -243,13 +243,41 @@ Side states: FAILED, CANCELLED, CRASHED
 python -m pytest --cov=app --cov-report=term-missing -v
 
 # Linter & type check
-python -m ruff check app tests scripts
+python -m ruff check .
 python -m mypy app
 ```
 
 ---
 
-## 10. Troubleshooting
+## 10. Before You Run the Smoke Scripts
+
+1. Run the preflight check from the repository root:
+   ```powershell
+   python scripts/preflight.py
+   ```
+2. Fix every `PROBLEM` line reported (`.env`, GUIDs, ≥32-char HMAC secrets, RSA private key PEM, `account-d.docusign.com`).
+3. Add `https://www.docusign.com` as a Redirect URI on your DocuSign sandbox app, open the one-time consent URL printed by `preflight.py`, and click **Allow Access**.
+4. Create at least one test envelope in your DocuSign Developer Sandbox so the last-30-days query returns data.
+5. Run the Phase 2 smoke test (DocuSign auth + 1 page of envelopes):
+   ```powershell
+   python scripts/smoke_phase2.py
+   ```
+6. For the full end-to-end smoke test (`scripts/smoke_phase4.py`), ensure MinIO is also running (e.g., `docker compose up -d minio`), then run:
+   ```powershell
+   python scripts/smoke_phase4.py
+   ```
+
+---
+
+## 11. CI
+
+GitHub Actions ([.github/workflows/docker-smoke.yml](file:///C:/Users/jaswa/Downloads/Docu%20sign%20master%20service/.github/workflows/docker-smoke.yml)) runs on every `push` and `pull_request` with two jobs on `ubuntu-latest`:
+- **`tests`**: Creates a clean Python 3.12 virtualenv, installs only `requirements.txt`, imports `app.main`, and runs `python -m pytest -q`.
+- **`docker`**: Generates throwaway `.env` values, builds the image (`docker compose build --no-cache`), boots `postgres`, `minio`, `migrate`, and `app` (`docker compose up -d --wait --wait-timeout 240`), verifies `GET /api/health` reports `checks.database == "ok"` and `checks.minio == "ok"`, verifies unsigned `GET /api/scan/list` returns `401`, and tears down the stack.
+
+---
+
+## 12. Troubleshooting
 
 - **`consent_required` from DocuSign OAuth**: Open the one-time consent URL from Section 3 in your browser logged in as `DOCUSIGN_USER_ID` and click **Allow Access**.
 - **`401` from HMAC (`invalid_signature`, `unknown_client`, `expired_timestamp`, `replay`)**:
@@ -259,5 +287,5 @@ python -m mypy app
   - Ensure a fresh `X-DS-Nonce` is generated per request.
 - **Database hostname errors (`postgres` vs `localhost`)**: Inside Docker Compose use `@postgres:5432`; when running locally on the host use `@localhost:5432` in `DATABASE_URL`.
 - **PowerShell JSON quoting**: PowerShell strips unescaped double quotes when passing JSON strings to Python CLI args. Use `--body-file payload.json` with `scripts/sign_request.py` to avoid quoting issues completely.
-- **`ModuleNotFoundError: greenlet` / SQLAlchemy asyncio**: Async SQLAlchemy requires `greenlet`. Ensure you install via `pip install -r requirements.txt` (which specifies `sqlalchemy[asyncio]>=2.0.35` and `greenlet>=3.0`).
+- **`ModuleNotFoundError: greenlet` / SQLAlchemy asyncio**: Async SQLAlchemy requires `greenlet`. Ensure you install via `python -m pip install -r requirements.txt` (which specifies `sqlalchemy[asyncio]>=2.0.35` and `greenlet>=3.0`).
 - **MinIO shows unhealthy in `docker-compose ps`**: Recent MinIO images do not include `curl`. Ensure `docker-compose.yml` uses the pinned `minio/minio:RELEASE.2024-11-07T00-52-20Z` image with `["CMD", "mc", "ready", "local"]` as the healthcheck command, and verify `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` are set in `.env`.

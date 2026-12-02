@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _PLACEHOLDER_PATTERNS = (
     "placeholder",
@@ -90,7 +90,9 @@ class Settings(BaseSettings):
 
     # --- Resilience ---
     EXTERNAL_CALL_MAX_RETRIES: int = 3
-    EXTERNAL_CALL_RETRY_DELAYS: list[float] = Field(default_factory=lambda: [1.0, 2.0, 4.0])
+    EXTERNAL_CALL_RETRY_DELAYS: Annotated[list[float], NoDecode] = Field(
+        default_factory=lambda: [1.0, 2.0, 4.0]
+    )
     EXTERNAL_CALL_JITTER: float = 0.25
     DLQ_PAYLOAD_MAX_BYTES: int = 16384
 
